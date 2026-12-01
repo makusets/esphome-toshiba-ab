@@ -50,7 +50,7 @@ external_components:
 # Use parity NONE for R410A Estia frames.
 # Adjust the pins for your board revision if needed.
 uart:
-  tx_pin: GPIO15
+  tx_pin: GPIO12
   rx_pin: GPIO13
   baud_rate: 2400
   parity: NONE
