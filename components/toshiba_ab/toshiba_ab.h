@@ -1154,6 +1154,9 @@ class ToshibaAbClimate : public Component, public uart::UARTDevice, public clima
   using EstiaDnReadCallback = std::function<void(bool, uint8_t)>;
   bool read_estia_first_gen_dn(uint8_t code, EstiaDnReadCallback callback);
   bool write_estia_first_gen_dn(uint8_t code, uint8_t value);
+  // A0/R32 service-code (DN) write. Send the observed 11:0A:...:15 frame.
+  // Read the value back with the separate F5 query (see docs/estia_r32_dn.md).
+  bool write_estia_r32_dn(uint16_t code, uint8_t value);
   void set_curve_shift_select(select::Select *entity) { curve_shift_select_ = entity; }
   void set_curve_shift(int shift);
   void send_estia_tracked_(const uint8_t *frame, size_t len, uint16_t ack_dtype);

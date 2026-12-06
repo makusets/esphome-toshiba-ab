@@ -4723,6 +4723,32 @@ void ToshibaAbClimate::decode_estia_first_gen_dn_(const DataFrame *frame) {
   if (callback) callback(true, frame->raw[7]);
 }
 
+
+bool ToshibaAbClimate::write_estia_r32_dn(uint16_t code, uint8_t value) {
+  if (this->read_only_ || !this->is_estia_r32() ||
+      this->is_initial_frame_send_block_active_(millis())) return false;
+  if (code > 0x0FFF) return false;
+  if (code == 0x6BC || code == 0x6BD || code == 0x6D2) {
+    ESP_LOGW(TAG, "Refusing to write safety-critical DN%03X", code);
+    return false;
+  }
+  uint8_t hi = static_cast<uint8_t>(code >> 8);
+  uint8_t lo = static_cast<uint8_t>(code & 0xFF);
+  uint8_t frame[16] = {
+    0xA0, 0x00, 0x11, 0x0A, 0x00,
+    static_cast<uint8_t>(this->remote_address_ >> 8),
+    static_cast<uint8_t>(this->remote_address_ & 0xFF),
+    0x08, 0x00, 0x00, 0x15, hi, lo, value, 0x00, 0x00
+  };
+  const size_t crc_len = sizeof(frame) - 2;
+  const uint16_t crc = estia_crc16(frame, crc_len);
+  frame[crc_len] = static_cast<uint8_t>(crc >> 8);
+  frame[crc_len + 1] = static_cast<uint8_t>(crc & 0xFF);
+  this->send_estia_tracked_(frame, sizeof(frame), 0x0015);
+  ESP_LOGI(TAG, "Write DN%03X=%u request sent", code, value);
+  return true;
+}
+
 void ToshibaAbClimate::estia_first_gen_reset_remote_error_() {
   if (!this->begin_remote_error_autoreset_()) return;
   ESP_LOGI(TAG, "Estia first-gen remote error reset: resending last known DHW state (%s)",
