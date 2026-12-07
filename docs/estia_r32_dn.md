@@ -136,33 +136,46 @@ component reads the value back and publishes the unit's actual value. Codes
 `6BC`, `6BD` and `6D2` are rejected by configuration because they are
 safety-critical.
 
-The lower-level actions remain available for scripts and one-shot work:
+### Diagnostic read/write actions
+
+For arbitrary codes and one-shot scripts, use the native
+`toshiba_ab.read_dn` and `toshiba_ab.write_dn` actions. An optional diagnostic
+text sensor receives the result; without it the result is only logged. These
+actions are also the right building blocks for Home Assistant services:
 
 ```yaml
+text_sensor:
+  - platform: template
+    name: "Estia DN result"
+    id: estia_dn_result
+    entity_category: diagnostic
+
 api:
   actions:
     - action: read_dn
       variables:
         code: int
       then:
-        - lambda: |-
-            if (!id(toshiba_estia).read_estia_r32_dn(code,
-                [](bool ok, uint8_t cur, uint8_t max, uint8_t min) {
-                  ESP_LOGI("dn", "DN read %s current=%u max=%u min=%u",
-                           ok ? "ok" : "failed", cur, max, min);
-                })) {
-              ESP_LOGW("dn", "read DN%03X rejected", code);
-            }
+        - toshiba_ab.read_dn:
+            id: toshiba_estia
+            code: !lambda 'return code;'
+            result: estia_dn_result
     - action: write_dn
       variables:
         code: int
         value: int
       then:
-        - lambda: |-
-            if (!id(toshiba_estia).write_estia_r32_dn(code, value)) {
-              ESP_LOGW("dn", "write DN%03X rejected", code);
-            }
+        - toshiba_ab.write_dn:
+            id: toshiba_estia
+            code: !lambda 'return code;'
+            value: !lambda 'return value;'
+            result: estia_dn_result
 ```
+
+The read action publishes `DNxxx = current (raw ..., max ..., min ...)`. The
+write action accepts `-128..255`, so negative signed values can be passed as
+their signed number and are written as two's complement. Writes still go
+through the helper's range and safety-critical-code checks.
 
 ## Raw debugging
 
