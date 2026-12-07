@@ -325,6 +325,50 @@ shows the unit's actual value. A negative `min_value` makes the entity
 interpret the raw byte as a signed value. Do not use this for the
 safety-critical DN codes `6BC`, `6BD` or `6D2`; configuration rejects them.
 
+### Diagnostic DN read/write actions
+
+Arbitrary DN codes can be read or written from scripts and Home Assistant
+services with the native `toshiba_ab.read_dn` and `toshiba_ab.write_dn`
+actions. Point an optional diagnostic text sensor at the action to see the
+result:
+
+```yaml
+text_sensor:
+  - platform: template
+    name: "Estia DN result"
+    id: estia_dn_result
+    entity_category: diagnostic
+
+api:
+  actions:
+    - action: read_dn
+      variables:
+        code: int
+      then:
+        - toshiba_ab.read_dn:
+            id: toshiba_estia
+            code: !lambda 'return code;'
+            result: estia_dn_result
+    - action: write_dn
+      variables:
+        code: int
+        value: int
+      then:
+        - toshiba_ab.write_dn:
+            id: toshiba_estia
+            code: !lambda 'return code;'
+            value: !lambda 'return value;'
+            result: estia_dn_result
+```
+
+The read action publishes `DNxxx = current (raw ..., max ..., min ...)`.
+The write action accepts `-128..255`, so negative signed values can be written
+as two's complement. It reports whether the frame was queued or rejected; it
+does not wait for the ACK. Follow it with `read_dn` when you need verification.
+Writes are still subject to the helper's range and safety-critical-code checks.
+These actions are for one-shot diagnostics and scripts; use the number entity
+for codes you control regularly.
+
 ### Optional BME280
 
 A BME280 may be connected to the board's I²C header to expose local temperature,

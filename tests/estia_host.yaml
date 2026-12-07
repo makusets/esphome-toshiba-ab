@@ -61,3 +61,25 @@ number:
     min_value: 20
     max_value: 65
     step: 1
+
+text_sensor:
+  - platform: template
+    name: Estia DN result
+    id: estia_dn_result
+
+button:
+  - platform: template
+    name: Estia DN read
+    on_press:
+      - toshiba_ab.read_dn:
+          id: toshiba_estia
+          code: 0x1A
+          result: estia_dn_result
+  - platform: template
+    name: Estia DN write
+    on_press:
+      - toshiba_ab.write_dn:
+          id: toshiba_estia
+          code: 0x1A
+          value: 45
+          result: estia_dn_result

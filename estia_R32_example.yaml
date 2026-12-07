@@ -287,6 +287,35 @@ climate:
 #     step: 1
 #     # update_interval: 30min
 
+# Optional: one-shot DN read/write actions for scripts and HA services. Add
+# these under the existing `api:` key near the top of this file:
+#   actions:
+#     - action: read_dn
+#       variables:
+#         code: int
+#       then:
+#         - toshiba_ab.read_dn:
+#             id: toshiba_estia
+#             code: !lambda 'return code;'
+#             result: estia_dn_result
+#     - action: write_dn
+#       variables:
+#         code: int
+#         value: int
+#       then:
+#         - toshiba_ab.write_dn:
+#             id: toshiba_estia
+#             code: !lambda 'return code;'
+#             value: !lambda 'return value;'
+#             result: estia_dn_result
+#
+# Optional diagnostic result text sensor for the actions above:
+# text_sensor:
+#   - platform: template
+#     name: "Estia DN result"
+#     id: estia_dn_result
+#     entity_category: diagnostic
+
 # Optional: 0-10V demand emulation
 # Uncomment the sections below to emulate the physical 0-10V interface
 # in software. This sends periodic heartbeats as address 0x0041.

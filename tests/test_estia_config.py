@@ -220,4 +220,41 @@ with tempfile.TemporaryDirectory(prefix="estia-config-", dir=work) as temp:
                             capture_output=True, text=True)
     assert result.returncode != 0
     assert "signed dn values must stay within -128..127" in result.stdout + result.stderr
+
+    # Native read/write actions, including templatable service arguments.
+    config.pop("number", None)
+    config["climate"] = [{"platform": "toshiba_ab", "name": "DHW", "id": "toshiba_estia",
+                          "frame_format": "a0"}]
+    config["text_sensor"] = [{"platform": "template", "name": "DN result", "id": "estia_dn_result"}]
+    action_block = """
+api:
+  actions:
+    - action: read_dn
+      variables:
+        code: int
+      then:
+        - toshiba_ab.read_dn:
+            id: toshiba_estia
+            code: !lambda 'return code;'
+            result: estia_dn_result
+    - action: write_dn
+      variables:
+        code: int
+        value: int
+      then:
+        - toshiba_ab.write_dn:
+            id: toshiba_estia
+            code: !lambda 'return code;'
+            value: !lambda 'return value;'
+            result: estia_dn_result
+"""
+    path = temp / "dn-actions.yaml"
+    path.write_text(yaml.safe_dump(config) + action_block)
+    subprocess.run([sys.executable, "-m", "esphome", "compile", "--only-generate", str(path)], check=True)
+    source = (build / "src/main.cpp").read_text()
+    assert "ToshibaAbReadDnAction" in source
+    assert "ToshibaAbWriteDnAction" in source
+    assert "set_code(" in source
+    assert "set_value(" in source
+    assert "set_result_text_sensor(estia_dn_result)" in source
 print("Estia configuration checks passed")

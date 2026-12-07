@@ -6,9 +6,11 @@ from esphome import automation
 import esphome.final_validate as fv
 from esphome.components import climate, uart, binary_sensor, sensor, select, switch, text_sensor, template
 from esphome.const import (
+    CONF_CODE,
     CONF_ID,
     CONF_NAME,
     CONF_SENSOR,
+    CONF_VALUE,
     CONF_BAUD_RATE,
     CONF_NUMBER,
     CONF_RX_PIN,
@@ -50,6 +52,7 @@ CONF_INDOOR_UNITS = "indoor_units"
 CONF_REMOTE_COUNT = "remote_count"
 CONF_REMOTE_ADDRESSES = "remote_addresses"
 CONF_CURVE_SHIFT = "curve_shift"
+CONF_RESULT = "result"
 
 CONF_ON_DATA_RECEIVED = "on_data_received"
 CONF_MASTER = "master"
@@ -185,6 +188,12 @@ ToshibaAbOnDataReceivedTrigger = toshiba_ab_ns.class_(
 
 ToshibaAbSendRawFrameAction = toshiba_ab_ns.class_(
     "ToshibaAbSendRawFrameAction", automation.Action
+)
+ToshibaAbReadDnAction = toshiba_ab_ns.class_(
+    "ToshibaAbReadDnAction", automation.Action
+)
+ToshibaAbWriteDnAction = toshiba_ab_ns.class_(
+    "ToshibaAbWriteDnAction", automation.Action
 )
 
 # ESPHome added the ``synchronous`` registration flag after the 2025.11
@@ -1062,4 +1071,49 @@ async def to_code_send_raw_frame(config, action_id, template_arg, args):
     var = cg.new_Pvariable(action_id, template_arg, await cg.get_variable(config[CONF_ID]))
     template_ = await cg.templatable(config[CONF_FRAME], args, cg.std_string)
     cg.add(var.set_frame(template_))
+    return var
+
+
+@automation.register_action(
+    "toshiba_ab.read_dn",
+    ToshibaAbReadDnAction,
+    cv.Schema(
+        {
+            cv.Required(CONF_ID): cv.use_id(ToshibaAbClimate),
+            cv.Required(CONF_CODE): cv.templatable(cv.hex_uint16_t),
+            cv.Optional(CONF_RESULT): cv.use_id(text_sensor.TextSensor),
+        }
+    ),
+    **RAW_FRAME_ACTION_OPTIONS,
+)
+async def to_code_read_dn(config, action_id, template_arg, args):
+    var = cg.new_Pvariable(action_id, template_arg, await cg.get_variable(config[CONF_ID]))
+    code_ = await cg.templatable(config[CONF_CODE], args, cg.uint16)
+    cg.add(var.set_code(code_))
+    if CONF_RESULT in config:
+        cg.add(var.set_result_text_sensor(await cg.get_variable(config[CONF_RESULT])))
+    return var
+
+
+@automation.register_action(
+    "toshiba_ab.write_dn",
+    ToshibaAbWriteDnAction,
+    cv.Schema(
+        {
+            cv.Required(CONF_ID): cv.use_id(ToshibaAbClimate),
+            cv.Required(CONF_CODE): cv.templatable(cv.hex_uint16_t),
+            cv.Required(CONF_VALUE): cv.templatable(cv.int_range(min=-128, max=255)),
+            cv.Optional(CONF_RESULT): cv.use_id(text_sensor.TextSensor),
+        }
+    ),
+    **RAW_FRAME_ACTION_OPTIONS,
+)
+async def to_code_write_dn(config, action_id, template_arg, args):
+    var = cg.new_Pvariable(action_id, template_arg, await cg.get_variable(config[CONF_ID]))
+    code_ = await cg.templatable(config[CONF_CODE], args, cg.uint16)
+    value_ = await cg.templatable(config[CONF_VALUE], args, cg.int_)
+    cg.add(var.set_code(code_))
+    cg.add(var.set_value(value_))
+    if CONF_RESULT in config:
+        cg.add(var.set_result_text_sensor(await cg.get_variable(config[CONF_RESULT])))
     return var

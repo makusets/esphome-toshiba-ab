@@ -1,3 +1,4 @@
+#include "esphome/components/toshiba_ab/automation.h"
 #include "esphome/components/toshiba_ab/toshiba_ab.h"
 #include "esphome/core/application.h"
 #include "esphome/components/host/preferences.h"
@@ -454,6 +455,73 @@ static void r32_dn_checks() {
   finish_reply();
   assert(unit.receive_data_frame(&reply));
   assert(dn.state == -20.0f);
+}
+
+static void r32_dn_action_checks() {
+  TestEstia unit;
+  unit.set_frame_format(FrameFormat::A0);
+  unit.set_remote_address(0x40);
+  unit.set_master_address(0x00);
+  unit.boot_millis_ = millis() - INITIAL_FRAME_SEND_BLOCK_MILLIS;
+
+  static uint16_t action_code = 0x1A;
+  static int action_value = 45;
+
+  text_sensor::TextSensor result;
+  ToshibaAbReadDnAction<> read_action(&unit);
+  read_action.set_code([]() { return action_code; });
+  read_action.set_result_text_sensor(&result);
+  read_action.play();
+  auto read = unit.pop_command();
+  assert(read.size() == 17 && read[2] == 0x15 && read[10] == 0x14 && read[13] == 0x1A);
+
+  unit.estia_r32_dn_sent_ = true;
+  unit.estia_r32_dn_sent_ms_ = millis();
+  DataFrame reply{};
+  reply.set_estia(true);
+  reply.set_estia_len(0x0E);
+  const uint8_t reply_bytes[] = {0x18, 0x0E, 0x00, 0x08, 0x00, 0x00, 0x40, 0x00, 0x14,
+                                 0x00, 0x1A, 0x2D, 0x41, 0x25, 0x00, 0x00, 0x00, 0x00};
+  std::copy(std::begin(reply_bytes), std::end(reply_bytes), reply.raw);
+  const uint16_t crc = reply.calculate_estia_crc();
+  reply.raw[16] = static_cast<uint8_t>(crc >> 8);
+  reply.raw[17] = static_cast<uint8_t>(crc & 0xFF);
+  assert(unit.receive_data_frame(&reply));
+  assert(result.state == "DN01A = 45 (raw 45, max 65, min 37)");
+
+  ToshibaAbWriteDnAction<> write_action(&unit);
+  write_action.set_code([]() { return action_code; });
+  write_action.set_value([]() { return action_value; });
+  write_action.set_result_text_sensor(&result);
+  unit.estia_pending_cmd_.clear();
+  write_action.play();
+  auto write = unit.pop_command();
+  const uint8_t expected_write[] = {0xA0, 0x00, 0x11, 0x0A, 0x00, 0x00, 0x40, 0x08,
+                                     0x00, 0x00, 0x15, 0x00, 0x1A, 0x2D, 0x76, 0x1C};
+  assert(std::equal(std::begin(expected_write), std::end(expected_write), write.begin()));
+  assert(result.state == "DN01A=45 write sent");
+  unit.estia_pending_cmd_.clear();
+
+  action_code = 0x6BC;
+  write_action.play();
+  assert(unit.raw_write_queue_.empty());
+  assert(result.state == "DN6BC=45 write rejected");
+
+  action_code = 0x1A;
+  action_value = -5;
+  write_action.play();
+  auto signed_write = unit.pop_command();
+  const uint8_t expected_signed_write[] = {0xA0, 0x00, 0x11, 0x0A, 0x00, 0x00, 0x40, 0x08,
+                                           0x00, 0x00, 0x15, 0x00, 0x1A, 0xFB, 0xC5, 0xA7};
+  assert(std::equal(std::begin(expected_signed_write), std::end(expected_signed_write),
+                    signed_write.begin()));
+  assert(result.state == "DN01A=-5 write sent");
+  unit.estia_pending_cmd_.clear();
+
+  action_value = 256;
+  write_action.play();
+  assert(unit.raw_write_queue_.empty());
+  assert(result.state == "DN01A value 256 out of range");
 }
 
 static DataFrame tu2c_remote_frame(uint8_t source) {
@@ -2537,6 +2605,7 @@ int main() {
   first_gen_signed_sensor_checks();
   dn_checks();
   r32_dn_checks();
+  r32_dn_action_checks();
   new (&App) Application();
   first_gen_dhw_demand_checks();
   first_gen_activity_checks();
