@@ -1,14 +1,21 @@
 # ESTIA R32 DN service-code read/write
 
 This documents the A0/R32 service-code ("DN") frames, hardware-verified on an
-ESTIA `HWT-1101XWHM3W-E` (R32, `frame_format: a0`). It is a protocol note, not a
-new YAML option: the current component only implements DN read/write for
-first-generation R410A. The raw frames below can be sent with the existing
-`toshiba_ab.send_raw_frame` action.
+ESTIA `HWT-1101XWHM3W-E` (R32, `frame_format: a0`). The component exposes a
+read helper, a write helper and opt-in `number` entities for explicitly
+configured codes (implementation in #312). The raw frames below can also be
+sent with the existing `toshiba_ab.send_raw_frame` action.
+
+Read and write use the ESP's current A0 source and master addresses. The source
+values in the captures below (`0x0041` for reads, `0x0040` for writes) came from
+different controllers; a single ESP can use its own assigned source for both.
+
+The `A0:00` prefix is shown on requests; on the wire every A0 frame starts with
+it. The reply and ACK lines below omit it for readability.
 
 ## Read
 
-Request (source `0x0041`):
+Request (source `0x0041` in this capture):
 
 ```text
 A0:00:15:0B:00:00:41:08:00:00:14:F5:<DN_hi>:<DN_lo>:00:<CRC_H>:<CRC_L>
@@ -24,7 +31,7 @@ Reply (master `0x0800` → remote `0x0041`, dtype `00:14`):
 R410A `F1`/`F2` navigation semantics are unchanged but are not needed for a
 single read.
 
-Example, DN1A (heating flow upper limit):
+Example, DN1A (heating flow upper limit), read from source `0x0041`:
 
 ```text
 request:  A0:00:15:0B:00:00:41:08:00:00:14:F5:00:1A:00:1B:FA
@@ -33,9 +40,15 @@ reply:    18:0E:00:08:00:00:41:00:14:00:1A:2D:41:25:00:00:FE:32
 
 `0x2D = 45 °C`, `0x41 = 65` (max), `0x25 = 37` (min).
 
+The same read from the ESP's default source `0x0040` uses this CRC:
+
+```text
+A0:00:15:0B:00:00:40:08:00:00:14:F5:00:1A:00:56:07
+```
+
 ## Write
 
-Request (source `0x0040`):
+Request (source `0x0040` in this capture):
 
 ```text
 A0:00:11:0A:00:00:40:08:00:00:15:<DN_hi>:<DN_lo>:<value>:<CRC_H>:<CRC_L>
@@ -89,11 +102,70 @@ The read query also matched 19 manually read codes exactly, including
 18:0E:00:08:00:00:41:00:14:00:A1:EC:EC:E2:00:00:FE:7B
 ```
 
-## Example ESPHome buttons
+## ESPHome number entities
 
-The `send_raw_frame` action can send either frame. The readback is visible in
-the ESPHome log; a dedicated parsed sensor is left to a follow-up component
-change.
+Expose only the codes you actually need. No entity is created for a code that
+is not listed, and the component does not scan the DN space. The default
+`update_interval: never` reads once after boot and again after a write; set an
+interval only if you want periodic refresh.
+
+```yaml
+climate:
+  - platform: toshiba_ab
+    name: "Toshiba Estia"
+    id: toshiba_estia
+    frame_format: a0
+
+number:
+  - platform: toshiba_ab
+    toshiba_ab_id: toshiba_estia
+    name: "Heating flow upper limit"
+    dn: 0x1A
+    min_value: 20
+    max_value: 65
+    step: 1
+    # update_interval: 30min  # optional; default never
+```
+
+A negative `min_value` makes the entity interpret the raw byte as signed; use
+that for curve-shift-style codes. A write is not published optimistically: the
+component reads the value back and publishes the unit's actual value. Codes
+`6BC`, `6BD` and `6D2` are rejected by configuration because they are
+safety-critical.
+
+The lower-level actions remain available for scripts and one-shot work:
+
+```yaml
+api:
+  actions:
+    - action: read_dn
+      variables:
+        code: int
+      then:
+        - lambda: |-
+            if (!id(toshiba_estia).read_estia_r32_dn(code,
+                [](bool ok, uint8_t cur, uint8_t max, uint8_t min) {
+                  ESP_LOGI("dn", "DN read %s current=%u max=%u min=%u",
+                           ok ? "ok" : "failed", cur, max, min);
+                })) {
+              ESP_LOGW("dn", "read DN%03X rejected", code);
+            }
+    - action: write_dn
+      variables:
+        code: int
+        value: int
+      then:
+        - lambda: |-
+            if (!id(toshiba_estia).write_estia_r32_dn(code, value)) {
+              ESP_LOGW("dn", "write DN%03X rejected", code);
+            }
+```
+
+## Raw debugging
+
+The `toshiba_ab.send_raw_frame` action can send either frame exactly as
+supplied. The readback is visible in the ESPHome log. Use this for protocol
+investigation, not as a normal Home Assistant control path.
 
 ```yaml
 button:
@@ -102,14 +174,7 @@ button:
     on_press:
       - toshiba_ab.send_raw_frame:
           id: toshiba_estia
-          frame: "A0:00:15:0B:00:00:41:08:00:00:14:F5:00:1A:00:1B:FA"
-
-  - platform: template
-    name: "Read DN25"
-    on_press:
-      - toshiba_ab.send_raw_frame:
-          id: toshiba_estia
-          frame: "A0:00:15:0B:00:00:41:08:00:00:14:F5:00:25:00:2E:90"
+          frame: "A0:00:15:0B:00:00:40:08:00:00:14:F5:00:1A:00:56:07"
 ```
 
 ## Safety
@@ -123,5 +188,5 @@ button:
 - The DN menu on the wired remote stops the unit while it is open; a raw
   write may cause a brief transient. Do not write while the unit is in a
   critical defrost/legionella phase.
-- This note documents raw frames only. A guarded read/write helper with
-  ACK/readback and restore-on-mismatch is the recommended component change.
+- A guarded read/write helper with ACK/readback is the recommended component
+  path; the number entity and actions above implement it.
