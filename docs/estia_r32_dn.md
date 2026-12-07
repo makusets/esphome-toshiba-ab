@@ -174,8 +174,10 @@ api:
 
 The read action publishes `DNxxx = current (raw ..., max ..., min ...)`. The
 write action accepts `-128..255`, so negative signed values can be passed as
-their signed number and are written as two's complement. Writes still go
-through the helper's range and safety-critical-code checks.
+their signed number and are written as two's complement. It reports whether the
+frame was queued or rejected; it does not wait for the ACK. Follow it with a
+read when you need verification. Writes still go through the helper's range and
+safety-critical-code checks.
 
 ## Raw debugging
 
