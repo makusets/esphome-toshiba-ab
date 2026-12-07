@@ -85,9 +85,10 @@ serialization, timeout recovery, reply checksums/addresses/codes, signed curve
 shift values and read-only/boot guards. A0/R32 checks cover the F5 read
 request, reply matching by source/destination/code, signed raw values, query
 timeouts, write source/destination handling, the write ACK, safety-code
-rejection and the opt-in DN number entity readback. Configuration checks cover
-the optional `curve_shift` entity, the opt-in `number` DN entity and their
-frame-format rules. Compile its ESP8266 path with:
+rejection, the opt-in DN number entity readback and the native `read_dn` /
+`write_dn` actions, including their diagnostic result text sensor. Configuration
+checks cover the optional `curve_shift` entity, the opt-in `number` DN entity,
+the native action codegen and their frame-format rules. Compile its ESP8266 path with:
 
 ```sh
 esphome compile tests/estia_curve_esp8266.yaml
