@@ -9,6 +9,9 @@ sent with the existing `toshiba_ab.send_raw_frame` action.
 Read and write use the ESP's current A0 source and master addresses. The source
 values in the captures below (`0x0041` for reads, `0x0040` for writes) came from
 different controllers; a single ESP can use its own assigned source for both.
+Hardware testing on 2026-12-07 used the component's auto-selected source
+`0x0041` for both directions; the unit acknowledged the write and answered the
+reads.
 
 The `A0:00` prefix is shown on requests; on the wire every A0 frame starts with
 it. The reply and ACK lines below omit it for readability.
