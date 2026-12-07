@@ -272,6 +272,21 @@ climate:
 ###########################################################################
 
 
+# Optional A0/R32 DN number entities. Only the codes listed here are created;
+# the component never scans the DN space. Each entity reads once after boot and
+# after each write. Add update_interval to refresh periodically (default never).
+# A negative min_value makes the raw byte signed. Do not use the safety-critical
+# codes 6BC, 6BD or 6D2; configuration rejects them.
+# number:
+#   - platform: toshiba_ab
+#     toshiba_ab_id: toshiba_estia
+#     name: "Estia Heating Flow Upper Limit"
+#     dn: 0x1A
+#     min_value: 20
+#     max_value: 65
+#     step: 1
+#     # update_interval: 30min
+
 # Optional: 0-10V demand emulation
 # Uncomment the sections below to emulate the physical 0-10V interface
 # in software. This sends periodic heartbeats as address 0x0041.

@@ -54,3 +54,10 @@ number:
         - lambda: |-
             if (std::isfinite(x) && x >= 0 && x <= 15)
               id(toshiba_estia).send_estia_demand(static_cast<uint8_t>(x));
+  - platform: toshiba_ab
+    toshiba_ab_id: toshiba_estia
+    name: Estia DN1A
+    dn: 0x1A
+    min_value: 20
+    max_value: 65
+    step: 1

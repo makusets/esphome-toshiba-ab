@@ -292,11 +292,38 @@ uart:
 climate:
   - platform: toshiba_ab
     name: "Toshiba Estia R32"
+    id: toshiba_estia
     frame_format: a0
 ```
 
 Use [`estia_R32_example.yaml`](estia_R32_example.yaml) for the complete R32 configuration,
 including optional demand emulation, sensors and runtime switches.
+
+### Optional R32 DN number entities
+
+A0/R32 service codes ("DN" codes) can be exposed as opt-in Home Assistant
+number entities. Only the codes listed in YAML are created, and the component
+never scans the DN space. Each entity reads once after boot and again after a
+write; periodic refresh is opt-in via `update_interval` (default `never`).
+
+```yaml
+number:
+  - platform: toshiba_ab
+    toshiba_ab_id: toshiba_estia
+    name: "Estia Heating Flow Upper Limit"
+    dn: 0x1A
+    min_value: 20
+    max_value: 65
+    step: 1
+    # update_interval: 30min  # optional; default never
+```
+
+The read and write frames use the ESP's current A0 source and master
+addresses. A write is never published optimistically: the entity reads the
+value back and publishes only the result, so a rejected or mismatched write
+shows the unit's actual value. A negative `min_value` makes the entity
+interpret the raw byte as a signed value. Do not use this for the
+safety-critical DN codes `6BC`, `6BD` or `6D2`; configuration rejects them.
 
 ### Optional BME280
 

@@ -1,7 +1,11 @@
 #pragma once
 
+#include "esphome/core/defines.h"
 #include "esphome/components/binary_sensor/binary_sensor.h"
 #include "esphome/components/climate/climate.h"
+#ifdef USE_NUMBER
+#include "esphome/components/number/number.h"
+#endif
 #include "esphome/components/sensor/sensor.h"
 #include "esphome/components/select/select.h"
 #include "esphome/components/switch/switch.h"
@@ -11,6 +15,7 @@
 #include <array>
 #include <bitset>
 #include <cctype>
+#include <cmath>
 #include <queue>
 #include <functional>
 #ifdef USE_TOSHIBA_AB_INTERRUPTIBLE_TX
@@ -38,6 +43,32 @@ class ToshibaAbEstiaCurveShiftSelect : public select::Select {
   void control(const std::string &value) override;
   ToshibaAbClimate *parent_;
 };
+
+#ifdef USE_NUMBER
+// Opt-in Home Assistant number for one A0/R32 service code (DN). It never
+// scans the DN space and is only created when a `number: platform: toshiba_ab`
+// entry is configured. Reads once after boot and after each write; periodic
+// refresh is opt-in via update_interval.
+class ToshibaAbEstiaDnNumber : public number::Number, public PollingComponent {
+ public:
+  explicit ToshibaAbEstiaDnNumber(ToshibaAbClimate *parent) : parent_(parent) {}
+  void set_dn_code(uint16_t code) { this->dn_code_ = code; }
+  void setup() override;
+  void update() override;
+  void dump_config() override;
+
+ protected:
+  void control(float value) override;
+  void request_read_();
+  void schedule_read_retry_();
+  uint8_t encode_value_(float value) const;
+  float decode_value_(uint8_t value) const;
+
+  ToshibaAbClimate *parent_;
+  uint16_t dn_code_{0};
+  uint8_t read_retry_attempts_{0};
+};
+#endif
 
 class ToshibaAbEstiaZoneClimate : public climate::Climate {
  public:
@@ -968,6 +999,7 @@ class ToshibaAbClimate : public Component, public uart::UARTDevice, public clima
   void set_water_heater_outlet_temp_sensor(sensor::Sensor *sensor) { water_heater_outlet_temp_sensor_ = sensor; }
   void set_zone2_water_temp_sensor(sensor::Sensor *sensor) { zone2_water_temp_sensor_ = sensor; }
   bool is_estia_r32() const { return data_reader.frame_format() == FrameFormat::A0; }
+  bool is_read_only() const { return read_only_; }
   void set_zone2_climate(ToshibaAbEstiaZoneClimate *zone) { zone2_climate_ = zone; }
   void control_estia_zone2(const climate::ClimateCall &call);
   void set_zone1_climate(ToshibaAbEstiaZoneClimate *zone1_climate) { zone1_climate_ = zone1_climate; }
@@ -1154,12 +1186,17 @@ class ToshibaAbClimate : public Component, public uart::UARTDevice, public clima
   using EstiaDnReadCallback = std::function<void(bool, uint8_t)>;
   bool read_estia_first_gen_dn(uint8_t code, EstiaDnReadCallback callback);
   bool write_estia_first_gen_dn(uint8_t code, uint8_t value);
-  // A0/R32 service-code (DN) write. Send the observed 11:0A:...:15 frame.
-  // Read the value back with the separate F5 query (see docs/estia_r32_dn.md).
+  // A0/R32 service-code (DN) read/write. The read callback receives
+  // (success, current, maximum, minimum) raw bytes; interpret them as signed
+  // where the DN is known to use a signed range. Read and write use the ESP's
+  // current A0 source and master addresses. One read is outstanding at a time;
+  // the timeout is 10s from transmission. False means the request was rejected.
+  using EstiaR32DnReadCallback = std::function<void(bool, uint8_t, uint8_t, uint8_t)>;
+  bool read_estia_r32_dn(uint16_t code, EstiaR32DnReadCallback callback);
   bool write_estia_r32_dn(uint16_t code, uint8_t value);
   void set_curve_shift_select(select::Select *entity) { curve_shift_select_ = entity; }
   void set_curve_shift(int shift);
-  void send_estia_tracked_(const uint8_t *frame, size_t len, uint16_t ack_dtype);
+  bool send_estia_tracked_(const uint8_t *frame, size_t len, uint16_t ack_dtype);
   
   // Reporting external sensor temperature to AC *************************
 
@@ -1231,6 +1268,12 @@ class ToshibaAbClimate : public Component, public uart::UARTDevice, public clima
   uint8_t estia_dn_dest_{0};
   uint32_t estia_dn_sent_ms_{0};
   EstiaDnReadCallback estia_dn_callback_;
+  bool estia_r32_dn_pending_{false};
+  bool estia_r32_dn_sent_{false};
+  uint16_t estia_r32_dn_code_{0};
+  uint32_t estia_r32_dn_sent_ms_{0};
+  std::vector<uint8_t> estia_r32_dn_request_;
+  EstiaR32DnReadCallback estia_r32_dn_callback_;
   bool begin_remote_error_autoreset_();
   void update_remote_error_(bool active);
   void update_estia_demand_(uint8_t ai1, uint8_t ai2, uint8_t ai3);

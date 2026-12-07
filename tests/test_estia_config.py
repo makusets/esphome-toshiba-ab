@@ -173,4 +173,51 @@ with tempfile.TemporaryDirectory(prefix="estia-config-", dir=work) as temp:
             assert result.returncode == 0, result.stderr
             source = (build / "src/main.cpp").read_text()
             assert f"set_fan_levels({expected})" in source, (framing, explicit)
+    config["uart"]["parity"] = "EVEN"
+    config["climate"] = [{"platform": "toshiba_ab", "name": "DHW", "id": "toshiba_estia",
+                          "frame_format": "a0"}]
+    config["number"] = [{
+        "platform": "toshiba_ab",
+        "toshiba_ab_id": "toshiba_estia",
+        "name": "DN1A",
+        "dn": "0x1A",
+        "min_value": -20,
+        "max_value": 65,
+        "step": 1,
+    }]
+    path = temp / "dn-number.yaml"
+    path.write_text(yaml.safe_dump(config))
+    subprocess.run([sys.executable, "-m", "esphome", "compile", "--only-generate", str(path)], check=True)
+    source = (build / "src/main.cpp").read_text()
+    assert "ToshibaAbEstiaDnNumber" in source
+    assert "set_dn_code(0x1A)" in source
+    assert "set_update_interval(4294967295UL)" in source
+    assert "traits.set_min_value(-20.0f)" in source
+    assert "traits.set_max_value(65.0f)" in source
+
+    for dn, message in (("0x6BC", "safety-critical"), ("0x1000", "12-bit code")):
+        config["number"][0]["dn"] = dn
+        path = temp / f"dn-number-{dn}.yaml"
+        path.write_text(yaml.safe_dump(config))
+        result = subprocess.run([sys.executable, "-m", "esphome", "config", str(path)],
+                                capture_output=True, text=True)
+        assert result.returncode != 0
+        assert message in result.stdout + result.stderr
+    config["number"][0]["dn"] = "0x1A"
+    config["number"][0]["min_value"] = 65
+    config["number"][0]["max_value"] = 20
+    path = temp / "dn-number-range.yaml"
+    path.write_text(yaml.safe_dump(config))
+    result = subprocess.run([sys.executable, "-m", "esphome", "config", str(path)],
+                            capture_output=True, text=True)
+    assert result.returncode != 0
+    assert "max_value must be greater than min_value" in result.stdout + result.stderr
+    config["number"][0]["min_value"] = -20
+    config["number"][0]["max_value"] = 128
+    path = temp / "dn-number-signed-range.yaml"
+    path.write_text(yaml.safe_dump(config))
+    result = subprocess.run([sys.executable, "-m", "esphome", "config", str(path)],
+                            capture_output=True, text=True)
+    assert result.returncode != 0
+    assert "signed dn values must stay within -128..127" in result.stdout + result.stderr
 print("Estia configuration checks passed")

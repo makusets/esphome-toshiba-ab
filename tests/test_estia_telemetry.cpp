@@ -286,6 +286,176 @@ static void dn_checks() {
   assert(!unit.write_estia_first_gen_dn(0x27, 0));
 }
 
+static void r32_dn_checks() {
+  TestEstia unit;
+  unit.set_frame_format(FrameFormat::A0);
+  unit.set_remote_address(0x40);
+  unit.set_master_address(0x00);
+  unit.boot_millis_ = millis();
+  assert(!unit.read_estia_r32_dn(0x1A, {}));  // Boot guard.
+  assert(!unit.write_estia_r32_dn(0x1A, 0));
+  unit.boot_millis_ = millis() - INITIAL_FRAME_SEND_BLOCK_MILLIS;
+  assert(!unit.read_estia_r32_dn(0x1000, {}));
+
+  bool read_ok = false;
+  uint8_t current = 0, maximum = 0, minimum = 0;
+  assert(unit.read_estia_r32_dn(0x1A, [&](bool ok, uint8_t cur, uint8_t max, uint8_t min) {
+    read_ok = ok;
+    current = cur;
+    maximum = max;
+    minimum = min;
+  }));
+  assert(!unit.read_estia_r32_dn(0x1B, {}));  // One outstanding query.
+  auto read = unit.pop_command();
+  const uint8_t expected_read[] = {0xA0, 0x00, 0x15, 0x0B, 0x00, 0x00, 0x40, 0x08, 0x00,
+                                   0x00, 0x14, 0xF5, 0x00, 0x1A, 0x00, 0x56, 0x07};
+  assert(std::equal(std::begin(expected_read), std::end(expected_read), read.begin()));
+
+  DataFrame reply{};
+  reply.set_estia(true);
+  reply.set_estia_len(0x0E);
+  const uint8_t reply_bytes[] = {0x18, 0x0E, 0x00, 0x08, 0x00, 0x00, 0x40, 0x00, 0x14,
+                                 0x00, 0x1A, 0x2D, 0x41, 0x25, 0x00, 0x00, 0x00, 0x00};
+  std::copy(std::begin(reply_bytes), std::end(reply_bytes), reply.raw);
+  auto finish_reply = [&]() {
+    const uint16_t crc = reply.calculate_estia_crc();
+    reply.raw[16] = static_cast<uint8_t>(crc >> 8);
+    reply.raw[17] = static_cast<uint8_t>(crc & 0xFF);
+  };
+
+  // A reply is accepted only after the request was transmitted and only when
+  // source, destination and code all match.
+  finish_reply();
+  unit.receive_data_frame(&reply);
+  assert(!read_ok && unit.estia_r32_dn_pending_);  // Still queued, not sent.
+  unit.estia_r32_dn_sent_ = true;
+  unit.estia_r32_dn_sent_ms_ = millis();
+  reply.raw[6] = 0x41;
+  finish_reply();
+  assert(unit.receive_data_frame(&reply));
+  assert(!read_ok && unit.estia_r32_dn_pending_);
+  reply.raw[6] = 0x40;
+  reply.raw[3] = 0x07;
+  finish_reply();
+  assert(unit.receive_data_frame(&reply));
+  assert(!read_ok && unit.estia_r32_dn_pending_);
+  reply.raw[3] = 0x08;
+  reply.raw[10] = 0x1B;
+  finish_reply();
+  assert(unit.receive_data_frame(&reply));
+  assert(!read_ok && unit.estia_r32_dn_pending_);
+  reply.raw[10] = 0x1A;
+  finish_reply();
+  assert(unit.receive_data_frame(&reply));
+  assert(read_ok && current == 0x2D && maximum == 0x41 && minimum == 0x25);
+  assert(!unit.estia_r32_dn_pending_);
+
+  // The ESP's configured A0 source is used for both read and write frames.
+  unit.set_remote_address(0x41);
+  assert(unit.read_estia_r32_dn(0x1A, {}));
+  auto read41 = unit.pop_command();
+  const uint8_t expected_read41[] = {0xA0, 0x00, 0x15, 0x0B, 0x00, 0x00, 0x41, 0x08, 0x00,
+                                     0x00, 0x14, 0xF5, 0x00, 0x1A, 0x00, 0x1B, 0xFA};
+  assert(std::equal(std::begin(expected_read41), std::end(expected_read41), read41.begin()));
+  unit.estia_r32_dn_pending_ = false;
+  unit.estia_r32_dn_request_.clear();
+
+  assert(unit.write_estia_r32_dn(0x1A, 0x2D));
+  auto write41 = unit.pop_command();
+  const uint8_t expected_write41[] = {0xA0, 0x00, 0x11, 0x0A, 0x00, 0x00, 0x41, 0x08,
+                                      0x00, 0x00, 0x15, 0x00, 0x1A, 0x2D, 0xF7, 0xA3};
+  assert(std::equal(std::begin(expected_write41), std::end(expected_write41), write41.begin()));
+  unit.estia_pending_cmd_.clear();
+  unit.estia_pending_ack_dtype_ = 0;
+
+  unit.set_remote_address(0x40);
+  assert(!unit.write_estia_r32_dn(0x6BC, 0));
+  assert(!unit.write_estia_r32_dn(0x1000, 0));
+  unit.set_read_only(true);
+  assert(!unit.write_estia_r32_dn(0x1A, 0));
+  assert(!unit.read_estia_r32_dn(0x1A, {}));
+  unit.set_read_only(false);
+
+  bool timed_out = false;
+  assert(unit.read_estia_r32_dn(0x21, [&](bool ok, uint8_t, uint8_t, uint8_t) { timed_out = !ok; }));
+  auto timeout_read = unit.pop_command();
+  (void) timeout_read;
+  unit.estia_r32_dn_sent_ = true;
+  unit.estia_r32_dn_sent_ms_ = millis() - ESTIA_DN_READ_TIMEOUT_MILLIS;
+  unit.update_estia_dn_();
+  assert(timed_out && !unit.estia_r32_dn_pending_);
+
+  // Signed values remain raw in the helper; callers decide how to interpret
+  // them (the number entity uses min_value < 0).
+  bool signed_ok = false;
+  uint8_t signed_value = 0;
+  assert(unit.read_estia_r32_dn(0xA1, [&](bool ok, uint8_t cur, uint8_t, uint8_t) {
+    signed_ok = ok;
+    signed_value = cur;
+  }));
+  auto signed_read = unit.pop_command();
+  (void) signed_read;
+  unit.estia_r32_dn_sent_ = true;
+  unit.estia_r32_dn_sent_ms_ = millis();
+  reply.raw[6] = 0x40;
+  reply.raw[9] = 0x00;
+  reply.raw[10] = 0xA1;
+  reply.raw[11] = 0xEC;
+  reply.raw[12] = 0xEC;
+  reply.raw[13] = 0xE2;
+  finish_reply();
+  assert(unit.receive_data_frame(&reply));
+  assert(signed_ok && signed_value == 0xEC);
+
+  // The write ACK uses dtype 00:15 and clears the pending command.
+  assert(unit.write_estia_r32_dn(0x1A, 0x2D));
+  auto ack_write = unit.pop_command();
+  (void) ack_write;
+  DataFrame ack{};
+  ack.set_estia(true);
+  ack.set_estia_len(0x09);
+  const uint8_t ack_bytes[] = {0x18, 0x09, 0x00, 0x08, 0x00, 0x00, 0x40,
+                               0x00, 0xA1, 0x00, 0x15, 0x00, 0x00};
+  std::copy(std::begin(ack_bytes), std::end(ack_bytes), ack.raw);
+  const uint16_t ack_crc = ack.calculate_estia_crc();
+  ack.raw[11] = static_cast<uint8_t>(ack_crc >> 8);
+  ack.raw[12] = static_cast<uint8_t>(ack_crc & 0xFF);
+  assert(unit.receive_data_frame(&ack));
+  assert(unit.estia_pending_cmd_.empty());
+
+  // A number entity uses the configured range and interprets a negative
+  // minimum as a signed DN value.
+  ToshibaAbEstiaDnNumber dn(&unit);
+  dn.set_dn_code(0x1A);
+  dn.traits.set_min_value(-20);
+  dn.traits.set_max_value(65);
+  dn.traits.set_step(1);
+  unit.set_remote_address(0x40);
+  unit.estia_pending_cmd_.clear();
+  dn.control(-5);
+  auto dn_write = unit.pop_command();
+  const uint8_t expected_dn_write[] = {0xA0, 0x00, 0x11, 0x0A, 0x00, 0x00, 0x40, 0x08,
+                                       0x00, 0x00, 0x15, 0x00, 0x1A, 0xFB, 0xC5, 0xA7};
+  assert(std::equal(std::begin(expected_dn_write), std::end(expected_dn_write), dn_write.begin()));
+  unit.estia_pending_cmd_.clear();
+  unit.estia_pending_ack_dtype_ = 0;
+
+  dn.request_read_();
+  auto dn_read = unit.pop_command();
+  (void) dn_read;
+  unit.estia_r32_dn_sent_ = true;
+  unit.estia_r32_dn_sent_ms_ = millis();
+  reply.raw[6] = 0x40;
+  reply.raw[9] = 0x00;
+  reply.raw[10] = 0x1A;
+  reply.raw[11] = 0xEC;
+  reply.raw[12] = 0x41;
+  reply.raw[13] = 0xE2;
+  finish_reply();
+  assert(unit.receive_data_frame(&reply));
+  assert(dn.state == -20.0f);
+}
+
 static DataFrame tu2c_remote_frame(uint8_t source) {
   DataFrame f{};
   f.set_tu2c(true);
@@ -2366,6 +2536,7 @@ int main() {
   first_gen_temperature_checks();
   first_gen_signed_sensor_checks();
   dn_checks();
+  r32_dn_checks();
   new (&App) Application();
   first_gen_dhw_demand_checks();
   first_gen_activity_checks();

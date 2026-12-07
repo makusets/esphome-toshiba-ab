@@ -82,8 +82,12 @@ includes the native API to compile unknown-state notifications.
 
 The host suite also checks first-generation DN read/write frames, query
 serialization, timeout recovery, reply checksums/addresses/codes, signed curve
-shift values and read-only/boot guards. Configuration checks cover the optional
-`curve_shift` entity and reject other frame formats. Compile its ESP8266 path with:
+shift values and read-only/boot guards. A0/R32 checks cover the F5 read
+request, reply matching by source/destination/code, signed raw values, query
+timeouts, write source/destination handling, the write ACK, safety-code
+rejection and the opt-in DN number entity readback. Configuration checks cover
+the optional `curve_shift` entity, the opt-in `number` DN entity and their
+frame-format rules. Compile its ESP8266 path with:
 
 ```sh
 esphome compile tests/estia_curve_esp8266.yaml
