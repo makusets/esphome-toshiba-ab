@@ -93,6 +93,21 @@ feedback.
 The water-pump status bit can remain set during circulation after heating/cooling
 is disabled. The heating/cooling compressor bit applies in both Heat and Cool.
 
+### Defrost / recovery activity (first-gen R410A, observed)
+
+On a first-generation R410A hydrobox (HWS-P805XWHT6-E / HWS-P805HR-E, v3.2,
+`frame_format: estia`) the `raw[8] bit0` flag described above as "heating resistor"
+was observed to assert for the whole defrost and recovery window (14 min 34 s for a
+~5 min defrost), while a physical energy meter showed only ~1.1 kW (no 6 kW
+hydro-unit resistor load). `raw[6]` remained `0x41` (Zone 1 active + Heat) throughout,
+so the Cool/Heat bits do not indicate defrost; `raw[7] bit4` (silent) only changed
+because Home Assistant disabled silent mode for the defrost.
+
+On this model, treat `raw[8] bit0` as a controller-reported **defrost/recovery
+activity** flag rather than the 6 kW heating resistor. The mapping from #293 may be
+model-specific. See #314 for the raw capture, power measurements and discussion.
+
+
 Byte 7 masks `0x20` (Night Setback) and `0x80` (Antibacteria) report retained
 programme settings that can remain enabled between operating periods. The
 Night Setback icon needs heating/cooling selected; the Antibacteria icon needs
