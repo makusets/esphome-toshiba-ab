@@ -930,6 +930,8 @@ class ToshibaAbClimate : public Component, public uart::UARTDevice, public clima
     data_reader.set_filter_frames(filter_frames);
   }
   bool get_filter_frames() const { return filter_frames_; }
+  // Select the alternate A0/R32 mode payload: 0x06 (heat) and 0x05 (cool).
+  void set_estia_mode_encoding_05_06(bool value) { estia_mode_encoding_05_06_ = value; }
   void set_packet_min_wait(uint32_t millis) { packet_min_wait_millis_ = millis; }
   void set_command_mode_read(uint8_t value) { command_mode_read_ = value; }
   void set_command_mode_write(uint8_t value) { command_mode_write_ = value; }
@@ -1475,7 +1477,9 @@ class ToshibaAbClimate : public Component, public uart::UARTDevice, public clima
   bool estia_was_connected_{false};
   uint16_t estia_source_address_{0x0040};  // default: mimic remote controller
   uint16_t estia_master_address_{0x0800};  // A0 master mode byte 0x08 + YAML master address
+  bool estia_mode_encoding_05_06_{false};
   climate::ClimateMode estia_last_active_mode_{climate::CLIMATE_MODE_HEAT};  // last known mode while powered on
+  bool estia_last_active_mode_known_{false};  // true only after a status with Zone 1 on
   bool estia_zone1_on_pending_{false};  // waiting for mode ACK before enabling Zone 1 operation
   uint8_t estia_pending_mode_cmd_{0};   // mode command to retry (0x01=cool, 0x02=heat)
   uint8_t estia_mode_retries_{0};       // retry counter for mode command
