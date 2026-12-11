@@ -245,6 +245,38 @@ A0:00:15:0A:00:00:40:08:00:00:E8:C0:01:00:<CRC_H>:<CRC_L>  # data request
 A0:00:18:26:00:SRC_H:SRC_L:DST_H:DST_L:00:E8:C1:01:00:DATA...:CRC_H:CRC_L
 ```
 
+### Mode payload variants
+
+The component supports two Heat/Cool payload families for the A0/R32
+space `03:C0` mode command. DHW on/off is the separate `00:41`
+`0x2C`/`0x28` pair and is unaffected:
+
+| `estia_mode_encoding` | Cool | Heat |
+| --- | --- | --- |
+| `01_02` (default) | `0x01` | `0x02` |
+| `05_06` | `0x05` | `0x06` |
+
+On a DHW-equipped **HWT-1101XWHM3W-E**, a Heat request using the default
+encoding was followed by Cooling status with DHW enabled. A later
+`0x02` was ACKed; in a separate `0x06` trial the unit already reported Heat
+and continued to report Heat. The first-generation ESTIA path selects its
+family from the DHW-availability status bit
+([issue #284](https://github.com/makusets/esphome-toshiba-ab/issues/284)); the
+A0 status has no confirmed equivalent, and DHW configuration alone does
+not identify the A0 family. Select it explicitly when confirmed:
+
+```yaml
+climate:
+  - platform: toshiba_ab
+    name: "Toshiba Estia DHW"
+    frame_format: a0
+    estia_mode_encoding: "05_06"
+```
+
+Set `05_06` where the unit's own remote, a controller capture, or the model
+documentation confirms it; do not use a wrong-mode A/B write as the test.
+Omit the option otherwise. The option is refused on other frame formats.
+
 ### Auto-detection
 
 Yes. In `auto` mode, the component watches the byte stream for a complete

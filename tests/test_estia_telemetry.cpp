@@ -2351,6 +2351,111 @@ static void test_a0_address_selection_and_ping() {
   assert(fixed.raw_write_queue_.empty());
 }
 
+static void a0_mode_encoding_checks() {
+  TestEstia unit;
+  unit.set_frame_format(FrameFormat::A0);
+  unit.set_estia_mode_encoding_05_06(true);
+  ToshibaAbEstiaZoneClimate zone(&unit);
+  unit.set_zone1_climate(&zone);
+
+  // Unknown cached mode: a Heat request from Off must send Automatik off,
+  // then the 05_06 Heat byte, then power on, each tracked to its ACK.
+  zone.mode = climate::CLIMATE_MODE_OFF;
+  assert(!unit.estia_last_active_mode_known_);
+  zone.make_call().set_mode(climate::CLIMATE_MODE_HEAT).perform();
+  auto automatik = unit.pop_command();
+  assert(automatik[9] == 0x03 && automatik[10] == 0xC4 && automatik[11] == 0x01 &&
+         automatik[12] == 0x00);
+  assert(!unit.estia_pending_cmd_.empty());
+  assert(unit.estia_pending_ack_dtype_ == 0x03C4);
+  acknowledge(unit, 0x03C4);
+  // The Automatik ACK queues the mode command; that is the next pending entry.
+  assert(!unit.estia_pending_cmd_.empty());
+  assert(unit.estia_pending_ack_dtype_ == 0x03C0);
+
+  auto heat = unit.pop_command();
+  assert(heat[9] == 0x03 && heat[10] == 0xC0 && heat[11] == 0x06);
+  assert(!unit.estia_pending_cmd_.empty());
+  assert(unit.estia_pending_ack_dtype_ == 0x03C0);
+  acknowledge(unit, 0x03C0);
+  // The mode ACK queues power-on; that is the next pending entry.
+  assert(!unit.estia_pending_cmd_.empty());
+  assert(unit.estia_pending_ack_dtype_ == 0x0041);
+
+  auto on = unit.pop_command();
+  assert(on[9] == 0x00 && on[10] == 0x41 && on[11] == 0x23);
+  acknowledge(unit, 0x0041);
+  assert(unit.estia_pending_cmd_.empty());
+  assert(unit.commands_empty());
+
+  // Both payload families and both duties, each tracked to its ACK.
+  unit.send_estia_mode(0x02);
+  auto tracked_heat = unit.pop_command();
+  assert(tracked_heat[9] == 0x03 && tracked_heat[10] == 0xC0 && tracked_heat[11] == 0x06);
+  assert(!unit.estia_pending_cmd_.empty());
+  assert(unit.estia_pending_ack_dtype_ == 0x03C0);
+  acknowledge(unit, 0x03C0);
+  assert(unit.estia_pending_cmd_.empty());
+  unit.send_estia_mode(0x01);
+  auto tracked_cool = unit.pop_command();
+  assert(tracked_cool[9] == 0x03 && tracked_cool[10] == 0xC0 && tracked_cool[11] == 0x05);
+  assert(!unit.estia_pending_cmd_.empty());
+  assert(unit.estia_pending_ack_dtype_ == 0x03C0);
+  acknowledge(unit, 0x03C0);
+  assert(unit.estia_pending_cmd_.empty());
+
+  unit.set_estia_mode_encoding_05_06(false);
+  unit.send_estia_mode(0x02);
+  auto legacy_heat = unit.pop_command();
+  assert(legacy_heat[9] == 0x03 && legacy_heat[10] == 0xC0 && legacy_heat[11] == 0x02);
+  assert(!unit.estia_pending_cmd_.empty());
+  assert(unit.estia_pending_ack_dtype_ == 0x03C0);
+  acknowledge(unit, 0x03C0);
+  unit.send_estia_mode(0x01);
+  auto legacy_cool = unit.pop_command();
+  assert(legacy_cool[9] == 0x03 && legacy_cool[10] == 0xC0 && legacy_cool[11] == 0x01);
+  assert(!unit.estia_pending_cmd_.empty());
+  assert(unit.estia_pending_ack_dtype_ == 0x03C0);
+  acknowledge(unit, 0x03C0);
+  assert(unit.estia_pending_cmd_.empty());
+  assert(unit.commands_empty());
+}
+
+static void a0_default_mode_resume_checks() {
+  TestEstia unit;
+  unit.set_frame_format(FrameFormat::A0);
+  ToshibaAbEstiaZoneClimate zone(&unit);
+  unit.set_zone1_climate(&zone);
+  // Receive Heat and then Off. Off clears the cache flag but leaves the
+  // last active mode Heat.
+  auto status = frame(0x58, 0x03C6, 18);
+  status.raw[3] = 0x08;
+  status.raw[13] = 72;  // 20 °C
+  const auto receive_status = [&](uint8_t flags) {
+    status.raw[9] = flags;
+    const uint16_t crc = status.calculate_estia_crc();
+    status.raw[18] = crc >> 8;
+    status.raw[19] = crc;
+    assert(unit.receive_data_frame(&status));
+  };
+  receive_status(0x41);  // Zone 1 on, Heat
+  assert(zone.mode == climate::CLIMATE_MODE_HEAT);
+  assert(unit.estia_last_active_mode_known_);
+  receive_status(0x00);  // Zone 1 off
+  assert(!unit.estia_last_active_mode_known_);
+  assert(unit.estia_last_active_mode_ == climate::CLIMATE_MODE_HEAT);
+  assert(zone.mode == climate::CLIMATE_MODE_OFF);
+  zone.make_call().set_mode(climate::CLIMATE_MODE_HEAT).perform();
+  auto automatik = unit.pop_command();
+  assert(automatik[9] == 0x03 && automatik[10] == 0xC4 && automatik[12] == 0x00);
+  acknowledge(unit, 0x03C4);
+  // Default 01_02: resume the known mode with power-on only, no 03:C0.
+  auto on = unit.pop_command();
+  assert(on[9] == 0x00 && on[10] == 0x41 && on[11] == 0x23);
+  acknowledge(unit, 0x0041);
+  assert(unit.commands_empty());
+}
+
 int main() {
   zone_mode_capability_checks();
   new (&App) Application();
@@ -2372,6 +2477,8 @@ int main() {
   first_gen_indicator_checks();
   first_gen_feature_control_checks();
   control_checks();
+  a0_mode_encoding_checks();
+  a0_default_mode_resume_checks();
   tu2c_address_checks();
   startup_address_checks();
   intake_air_temperature_checks();

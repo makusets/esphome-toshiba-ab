@@ -86,6 +86,36 @@ with tempfile.TemporaryDirectory(prefix="estia-config-", dir=work) as temp:
         assert result.returncode != 0
         assert "silent_mode requires frame_format: estia" in result.stdout + result.stderr
 
+    # A0/R32 mode payload family: explicit only on a0/estia_a0.
+    for encoding, expected in (("05_06", "true"), ("01_02", "false"), (None, "false")):
+        climate = {"platform": "toshiba_ab", "name": "DHW", "frame_format": "a0"}
+        if encoding is not None:
+            climate["estia_mode_encoding"] = encoding
+        config["climate"] = [climate]
+        path = temp / f"mode-{encoding or 'default'}.yaml"
+        path.write_text(yaml.safe_dump(config))
+        subprocess.run([sys.executable, "-m", "esphome", "compile", "--only-generate", str(path)],
+                       check=True)
+        source = (build / "src/main.cpp").read_text()
+        assert f"set_estia_mode_encoding_05_06({expected})" in source, encoding
+    config["climate"] = [{"platform": "toshiba_ab", "name": "DHW", "frame_format": "estia_a0",
+                          "estia_mode_encoding": "05_06"}]
+    path = temp / "mode-alias.yaml"
+    path.write_text(yaml.safe_dump(config))
+    subprocess.run([sys.executable, "-m", "esphome", "compile", "--only-generate", str(path)],
+                   check=True)
+    source = (build / "src/main.cpp").read_text()
+    assert "set_estia_mode_encoding_05_06(true)" in source
+    for framing in ("estia", "normal", "tu2c", "auto"):
+        config["climate"] = [{"platform": "toshiba_ab", "name": "DHW", "frame_format": framing,
+                              "estia_mode_encoding": "05_06"}]
+        path = temp / f"mode-reject-{framing}.yaml"
+        path.write_text(yaml.safe_dump(config))
+        result = subprocess.run([sys.executable, "-m", "esphome", "compile", "--only-generate", str(path)],
+                                capture_output=True, text=True)
+        assert result.returncode != 0, framing
+        assert "estia_mode_encoding requires frame_format: a0" in result.stdout + result.stderr, framing
+
     for legacy, canonical in (
         ("hotwater_pump_heating", "dhw_compressor_active"),
         ("hotwater_resistor_heating", "dhw_resistor_active"),

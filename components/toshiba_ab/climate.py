@@ -54,6 +54,7 @@ CONF_CURVE_SHIFT = "curve_shift"
 CONF_ON_DATA_RECEIVED = "on_data_received"
 CONF_MASTER = "master"
 CONF_REMOTE = "remote"
+CONF_ESTIA_MODE_ENCODING = "estia_mode_encoding"
 CONF_COMMAND_MODE_READ = "command_mode_read"
 CONF_COMMAND_MODE_WRITE = "command_mode_write"
 CONF_FRAME_FORMAT = "frame_format"
@@ -324,6 +325,11 @@ def _validate_wall_mounted_louvre(config):
         raise cv.Invalid("curve_shift requires frame_format: estia (first-generation R410A)")
     if CONF_SILENT_MODE in config and config[CONF_FRAME_FORMAT] != "estia":
         raise cv.Invalid("silent_mode requires frame_format: estia (first-generation R410A)")
+    if CONF_ESTIA_MODE_ENCODING in config and config[CONF_FRAME_FORMAT] not in (
+        "a0",
+        "estia_a0",
+    ):
+        raise cv.Invalid("estia_mode_encoding requires frame_format: a0 (Estia R32)")
     if (CONF_FAULT_CODE in config or CONF_FAULT_ACTIVE in config) and config[CONF_FRAME_FORMAT] != "estia":
         raise cv.Invalid("fault_code and fault_active require frame_format: estia (first-generation R410A)")
     return config
@@ -343,6 +349,11 @@ CONFIG_SCHEMA = cv.All(
         ),
         cv.Optional(CONF_MASTER): cv.uint8_t,
         cv.Optional(CONF_REMOTE): cv.uint8_t,
+        # A0/R32 mode payload family. Select it from the unit's protocol
+        # evidence; see docs/frame_formats.md.
+        cv.Optional(CONF_ESTIA_MODE_ENCODING): cv.one_of(
+            "01_02", "05_06", lower=True
+        ),
         cv.Optional(CONF_COMMAND_MODE_READ, default=0x08): cv.uint8_t,
         cv.Optional(CONF_COMMAND_MODE_WRITE, default=0x80): cv.uint8_t,
         cv.Optional(CONF_FRAME_FORMAT, default="auto"): cv.one_of(*FRAME_FORMATS, lower=True),
@@ -809,6 +820,11 @@ async def to_code(config):
         cg.add(var.set_master_address(config[CONF_MASTER]))
     if CONF_REMOTE in config:
         cg.add(var.set_remote_address(config[CONF_REMOTE]))
+    cg.add(
+        var.set_estia_mode_encoding_05_06(
+            config.get(CONF_ESTIA_MODE_ENCODING, "01_02") == "05_06"
+        )
+    )
 
     if CONF_CURVE_SHIFT in config:
         curve_shift = await select.new_select(

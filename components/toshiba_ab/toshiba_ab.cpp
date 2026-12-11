@@ -2650,7 +2650,9 @@ bool ToshibaAbClimate::receive_data_frame(const struct DataFrame *frame) {
       } else if (dtype == 0x03C0) {
         // Mode command
         uint8_t cmd = frame->raw[9];
-        ESP_LOGV(TAG, "    MODE %s(0x%02X)", cmd == 0x01 ? "COOL" : (cmd == 0x02 ? "HEAT" : "???"), cmd);
+        ESP_LOGV(TAG, "    MODE %s(0x%02X)",
+                 (cmd == 0x01 || cmd == 0x05) ? "COOL" : ((cmd == 0x02 || cmd == 0x06) ? "HEAT" : "???"),
+                 cmd);
       } else if (dtype == 0x03C4 && frame_len >= 11) {
         // Independent feature selectors, including boost and Automatik.
         ESP_LOGV(TAG, "    FEATURE selector=0x%02X value=0x%02X", frame->raw[9], frame->raw[10]);
@@ -3881,8 +3883,14 @@ void ToshibaAbClimate::publish_estia_zone1_state_(bool zone1_on, bool is_cooling
                                                   float setpoint) {
   if (zone1_on && !is_cooling && !is_heating)
     ESP_LOGV(TAG, "Zone 1 is powered without an explicit heat/cool status; retaining heat mode");
-  if (zone1_on)
+  if (zone1_on) {
     this->estia_last_active_mode_ = is_cooling ? climate::CLIMATE_MODE_COOL : climate::CLIMATE_MODE_HEAT;
+    this->estia_last_active_mode_known_ = true;
+  } else {
+    // Zone 1 is off; the cached mode is not trustworthy, so a Heat request
+    // from Off must send the mode explicitly rather than only power on.
+    this->estia_last_active_mode_known_ = false;
+  }
   this->publish_estia_zone_state_(this->zone1_climate_, zone1_on, is_cooling, automatik, setpoint);
 }
 
@@ -4305,7 +4313,13 @@ void ToshibaAbClimate::send_estia_mode(uint8_t mode_cmd) {
   uint16_t dst = this->estia_master_address_;
 
   // Mode command: A0:00:11:08:00:SRC:08:00:03:C0:CMD:CRC
-  // 0x02=heating, 0x01=cooling
+  // The opt-in family sends 0x06=heat / 0x05=cool; see the A0 mode
+  // payload notes in docs/frame_formats.md.
+  uint8_t payload = mode_cmd;
+  if (this->estia_mode_encoding_05_06_) {
+    if (mode_cmd == 0x02) payload = 0x06;
+    else if (mode_cmd == 0x01) payload = 0x05;
+  }
   uint8_t frame[] = {
     0xA0, 0x00,                         // prefix
     0x11,                               // type: command
@@ -4314,7 +4328,7 @@ void ToshibaAbClimate::send_estia_mode(uint8_t mode_cmd) {
     (uint8_t)(src >> 8), (uint8_t)(src & 0xFF),  // source
     (uint8_t)(dst >> 8), (uint8_t)(dst & 0xFF),  // dest: master
     0x03, 0xC0,                         // dtype: mode control
-    mode_cmd,                           // 0x02=heat, 0x01=cool
+    payload,                            // family-specific heat/cool byte
     0x00, 0x00                          // CRC placeholder
   };
 
@@ -4323,7 +4337,8 @@ void ToshibaAbClimate::send_estia_mode(uint8_t mode_cmd) {
   frame[crc_len]     = (crc >> 8) & 0xFF;
   frame[crc_len + 1] = crc & 0xFF;
 
-  ESP_LOGD(TAG, "TX: mode=%s (cmd=0x%02X)", mode_cmd == 0x01 ? "COOL" : "HEAT", mode_cmd);
+  ESP_LOGD(TAG, "TX: mode=%s (cmd=0x%02X)",
+           (mode_cmd == 0x01 || payload == 0x05) ? "COOL" : "HEAT", payload);
   log_raw_data("Estia TX", frame, sizeof(frame));
 
   this->send_estia_tracked_(frame, sizeof(frame), 0x03C0);  // ACK: 00:A1:03:C0
@@ -4357,7 +4372,11 @@ void ToshibaAbClimate::set_estia_zone1_operating_mode_(climate::ClimateMode mode
   const auto *zone = this->zone1_climate_ != nullptr ? this->zone1_climate_ : this->zone2_climate_;
   if (zone != nullptr && zone->mode == climate::CLIMATE_MODE_OFF) {
     const climate::ClimateMode last_mode = this->estia_last_active_mode_;
-    if (mode != last_mode) {
+    // Only the 05_06 family needs the explicit mode write when the cache is
+    // unknown. The default 01_02 behaviour (resume the last mode with
+    // power-on only) is preserved.
+    if (mode != last_mode ||
+        (this->estia_mode_encoding_05_06_ && !this->estia_last_active_mode_known_)) {
       this->estia_pending_mode_cmd_ = mode == climate::CLIMATE_MODE_COOL ? 0x01 : 0x02;
       this->estia_zone1_on_pending_ = true;
       this->estia_mode_retries_ = 0;
