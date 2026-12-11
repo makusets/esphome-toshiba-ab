@@ -173,4 +173,175 @@ with tempfile.TemporaryDirectory(prefix="estia-config-", dir=work) as temp:
             assert result.returncode == 0, result.stderr
             source = (build / "src/main.cpp").read_text()
             assert f"set_fan_levels({expected})" in source, (framing, explicit)
+    config["uart"]["parity"] = "EVEN"
+    config["climate"] = [{"platform": "toshiba_ab", "name": "DHW", "id": "toshiba_estia",
+                          "frame_format": "a0"}]
+    config["number"] = [{
+        "platform": "toshiba_ab",
+        "toshiba_ab_id": "toshiba_estia",
+        "name": "DN1A",
+        "dn": "0x1A",
+        "min_value": 37,
+        "max_value": 65,
+        "step": 1,
+    }]
+    path = temp / "dn-number.yaml"
+    path.write_text(yaml.safe_dump(config))
+    subprocess.run([sys.executable, "-m", "esphome", "compile", "--only-generate", str(path)], check=True)
+    source = (build / "src/main.cpp").read_text()
+    assert "ToshibaAbEstiaDnNumber" in source
+    assert "set_dn_code(0x1A)" in source
+    assert "set_update_interval(4294967295UL)" in source
+    assert "traits.set_min_value(37.0f)" in source
+    assert "traits.set_max_value(65.0f)" in source
+
+    def expect_dn_number(dn, minimum, maximum, suffix=None, *, use_defaults=False):
+        suffix = suffix or dn
+        entity = config["number"][0]
+        entity["dn"] = dn
+        if use_defaults:
+            entity.pop("min_value", None)
+            entity.pop("max_value", None)
+        else:
+            entity.update({"min_value": minimum, "max_value": maximum})
+        path = temp / f"dn-{suffix}.yaml"
+        path.write_text(yaml.safe_dump(config))
+        subprocess.run([sys.executable, "-m", "esphome", "compile", "--only-generate", str(path)], check=True)
+        generated = (build / "src/main.cpp").read_text()
+        assert f"set_dn_code({dn})" in generated, dn
+        assert f"traits.set_min_value({float(minimum)}f)" in generated, dn
+        assert f"traits.set_max_value({float(maximum)}f)" in generated, dn
+
+    # Every supported writable code, including the signed 0x22 and 0x27.
+    expect_dn_number("0x09", 40, 80, "0x09")
+    expect_dn_number("0x1A", 37, 65, "0x1A")
+    expect_dn_number("0x20", 20, 45, "0x20")
+    expect_dn_number("0x21", 40, 65, "0x21")
+    expect_dn_number("0x22", -40, 20, use_defaults=True)
+    expect_dn_number("0x25", 0, 15, "0x25")
+    expect_dn_number("0x27", -5, 5, "0x27")
+    # A non-negative subset of a signed code is valid; decoding stays signed.
+    expect_dn_number("0x22", 0, 20, "0x22-subset")
+    expect_dn_number("0x27", 0, 5, "0x27-subset")
+
+    def expect_dn_error(dn, minimum, maximum, message, suffix):
+        config["number"][0].update({"dn": dn, "min_value": minimum, "max_value": maximum})
+        path = temp / f"dn-invalid-{suffix}.yaml"
+        path.write_text(yaml.safe_dump(config))
+        result = subprocess.run([sys.executable, "-m", "esphome", "config", str(path)],
+                                capture_output=True, text=True)
+        assert result.returncode != 0, (dn, minimum, maximum)
+        assert message in result.stdout + result.stderr, (dn, minimum, maximum, message)
+
+    # Decimal 20 is DN 0x14, not DN 0x20. It is readable but not writable.
+    expect_dn_error(20, 0, 255, "dn 0x014 is not a supported writable service code", "decimal20")
+    expect_dn_error("0x14", 0, 255, "not a supported writable service code", "dn14")
+    expect_dn_error("0x1A", -20, 65, "uses the unsigned range 37..65", "dn1a-signed")
+    expect_dn_error("0x1A", 20, 65, "dn 0x01A values must stay within 37..65", "dn1a-min")
+    expect_dn_error("0x1A", 37, 66, "dn 0x01A values must stay within 37..65", "dn1a-max")
+    expect_dn_error("0x1A", 37, 54.5, "must be whole numbers", "dn1a-fraction")
+    expect_dn_error("0x27", -6, 5, "dn 0x027 values must stay within -5..5", "dn27-min")
+    expect_dn_error("0x25", 0, 20, "dn 0x025 values must stay within 0..15", "dn25-max")
+    expect_dn_error("0x20", 20, 46, "dn 0x020 values must stay within 20..45", "dn20-max")
+    expect_dn_error("0x21", 39, 65, "dn 0x021 values must stay within 40..65", "dn21-min")
+    expect_dn_error("0x09", 39, 80, "dn 0x009 values must stay within 40..80", "dn09-min")
+    for dn, message in (("0x6BC", "safety-critical"), ("0x1000", "12-bit code")):
+        config["number"][0].update({"dn": dn, "min_value": 0, "max_value": 1})
+        path = temp / f"dn-number-{dn}.yaml"
+        path.write_text(yaml.safe_dump(config))
+        result = subprocess.run([sys.executable, "-m", "esphome", "config", str(path)],
+                                capture_output=True, text=True)
+        assert result.returncode != 0
+        assert message in result.stdout + result.stderr
+    config["number"][0].update({"dn": "0x1A", "min_value": 65, "max_value": 37})
+    path = temp / "dn-number-range.yaml"
+    path.write_text(yaml.safe_dump(config))
+    result = subprocess.run([sys.executable, "-m", "esphome", "config", str(path)],
+                            capture_output=True, text=True)
+    assert result.returncode != 0
+    assert "max_value must be greater than min_value" in result.stdout + result.stderr
+
+    # Native read/write actions, including templatable service arguments.
+    config.pop("number", None)
+    config["climate"] = [{"platform": "toshiba_ab", "name": "DHW", "id": "toshiba_estia",
+                          "frame_format": "a0"}]
+    config["text_sensor"] = [{"platform": "template", "name": "DN result", "id": "estia_dn_result"}]
+    action_block = """
+api:
+  actions:
+    - action: read_dn
+      variables:
+        code: int
+      then:
+        - toshiba_ab.read_dn:
+            id: toshiba_estia
+            code: !lambda 'return code;'
+            result: estia_dn_result
+    - action: write_dn
+      variables:
+        code: int
+        value: int
+      then:
+        - toshiba_ab.write_dn:
+            id: toshiba_estia
+            code: !lambda 'return code;'
+            value: !lambda 'return value;'
+            result: estia_dn_result
+"""
+    path = temp / "dn-actions.yaml"
+    path.write_text(yaml.safe_dump(config) + action_block)
+    subprocess.run([sys.executable, "-m", "esphome", "compile", "--only-generate", str(path)], check=True)
+    source = (build / "src/main.cpp").read_text()
+    assert "ToshibaAbReadDnAction" in source
+    assert "ToshibaAbWriteDnAction" in source
+    assert "set_code(" in source
+    assert "set_value(" in source
+    assert "set_result_text_sensor(estia_dn_result)" in source
+
+    # Static action codegen keeps decimal values decimal: 20 is 0x14, 65 is 0x41.
+    config.pop("text_sensor", None)
+    static_actions = """
+api:
+  actions:
+    - action: read_dn
+      variables:
+        code: int
+      then:
+        - toshiba_ab.read_dn:
+            id: toshiba_estia
+            code: 0x20
+    - action: write_dn
+      variables:
+        value: int
+      then:
+        - toshiba_ab.write_dn:
+            id: toshiba_estia
+            code: 65
+            value: !lambda 'return value;'
+"""
+    path = temp / "dn-static-actions.yaml"
+    path.write_text(yaml.safe_dump(config) + static_actions)
+    subprocess.run([sys.executable, "-m", "esphome", "compile", "--only-generate", str(path)], check=True)
+    source = (build / "src/main.cpp").read_text()
+    assert "return 0x20;" in source
+    assert "return 0x41;" in source
+
+    # A non-templated action code must stay inside the 12-bit DN space.
+    bad_action = """
+api:
+  actions:
+    - action: read_dn
+      variables:
+        code: int
+      then:
+        - toshiba_ab.read_dn:
+            id: toshiba_estia
+            code: 0x1000
+"""
+    path = temp / "dn-bad-action.yaml"
+    path.write_text(yaml.safe_dump(config) + bad_action)
+    result = subprocess.run([sys.executable, "-m", "esphome", "config", str(path)],
+                            capture_output=True, text=True)
+    assert result.returncode != 0
+    assert "12-bit DN code" in result.stdout + result.stderr
 print("Estia configuration checks passed")

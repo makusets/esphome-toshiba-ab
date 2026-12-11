@@ -1,7 +1,11 @@
 #pragma once
 
+#include "esphome/core/defines.h"
 #include "esphome/components/binary_sensor/binary_sensor.h"
 #include "esphome/components/climate/climate.h"
+#ifdef USE_NUMBER
+#include "esphome/components/number/number.h"
+#endif
 #include "esphome/components/sensor/sensor.h"
 #include "esphome/components/select/select.h"
 #include "esphome/components/switch/switch.h"
@@ -11,8 +15,10 @@
 #include <array>
 #include <bitset>
 #include <cctype>
+#include <cmath>
 #include <queue>
 #include <functional>
+#include <vector>
 #ifdef USE_TOSHIBA_AB_INTERRUPTIBLE_TX
 #include <SoftwareSerial.h>
 #endif
@@ -21,6 +27,35 @@ namespace esphome {
 namespace toshiba_ab {
 
 class ToshibaAbClimate;
+
+// Supported A0/R32 service codes (DN) and the numeric domain printed in the
+// Toshiba service manual DN table. The device's fresh min/max narrows this
+// further on every write, because some limits are model-dependent.
+struct EstiaR32DnSpec {
+  uint16_t code;
+  int min_value;
+  int max_value;
+  bool is_signed;
+};
+
+enum class EstiaR32DnWriteResult : uint8_t {
+  OK,                 // ACKed and a fresh readback matches the written byte.
+  RANGE,              // Value outside the configured/device range; no write sent.
+  TIMEOUT,            // ACK or readback did not complete within the bounded attempts.
+  READBACK_MISMATCH,  // ACKed, but the readback never matched; the write is not retried.
+  CANCELLED,          // Address reassignment, read-only mode, or queue teardown.
+};
+
+struct EstiaR32DnWriteOutcome {
+  EstiaR32DnWriteResult result;
+  uint8_t raw_value{0};
+  bool has_raw_value{false};
+  int device_min{0};
+  int device_max{0};
+  bool has_device_range{false};
+};
+
+using EstiaR32DnWriteCallback = std::function<void(const EstiaR32DnWriteOutcome &)>;
 
 class ToshibaAbWallMountedLouvreSelect : public select::Select {
  public:
@@ -38,6 +73,32 @@ class ToshibaAbEstiaCurveShiftSelect : public select::Select {
   void control(const std::string &value) override;
   ToshibaAbClimate *parent_;
 };
+
+#ifdef USE_NUMBER
+// Opt-in Home Assistant number for one A0/R32 service code (DN). It never
+// scans the DN space and is only created when a `number: platform: toshiba_ab`
+// entry is configured. Reads once after boot; writes are verified by the
+// parent's serialized range-read/ACK/readback transaction. Periodic refresh is
+// opt-in via update_interval.
+class ToshibaAbEstiaDnNumber : public number::Number, public PollingComponent {
+ public:
+  explicit ToshibaAbEstiaDnNumber(ToshibaAbClimate *parent) : parent_(parent) {}
+  void set_dn_code(uint16_t code) { this->dn_code_ = code; }
+  void setup() override;
+  void update() override;
+  void dump_config() override;
+
+ protected:
+  void control(float value) override;
+  void request_read_();
+  void schedule_read_retry_();
+  float decode_value_(uint8_t value) const;
+
+  ToshibaAbClimate *parent_;
+  uint16_t dn_code_{0};
+  uint8_t read_retry_attempts_{0};
+};
+#endif
 
 class ToshibaAbEstiaZoneClimate : public climate::Climate {
  public:
@@ -968,6 +1029,7 @@ class ToshibaAbClimate : public Component, public uart::UARTDevice, public clima
   void set_water_heater_outlet_temp_sensor(sensor::Sensor *sensor) { water_heater_outlet_temp_sensor_ = sensor; }
   void set_zone2_water_temp_sensor(sensor::Sensor *sensor) { zone2_water_temp_sensor_ = sensor; }
   bool is_estia_r32() const { return data_reader.frame_format() == FrameFormat::A0; }
+  bool is_read_only() const { return read_only_; }
   void set_zone2_climate(ToshibaAbEstiaZoneClimate *zone) { zone2_climate_ = zone; }
   void control_estia_zone2(const climate::ClimateCall &call);
   void set_zone1_climate(ToshibaAbEstiaZoneClimate *zone1_climate) { zone1_climate_ = zone1_climate; }
@@ -1154,6 +1216,24 @@ class ToshibaAbClimate : public Component, public uart::UARTDevice, public clima
   using EstiaDnReadCallback = std::function<void(bool, uint8_t)>;
   bool read_estia_first_gen_dn(uint8_t code, EstiaDnReadCallback callback);
   bool write_estia_first_gen_dn(uint8_t code, uint8_t value);
+  // A0/R32 service-code (DN) read/write. The read callback receives
+  // (success, current, maximum, minimum) raw bytes; interpret them as signed
+  // where the DN is known to use a signed range. Read and write use the ESP's
+  // current A0 source and master addresses. One read is outstanding at a time;
+  // the timeout is 10s from queueing. False means the request was rejected.
+  //
+  // Writes are serialized: the current range/limit is read first, the value is
+  // checked against the intersection of the configured/manual bounds and the
+  // fresh device bounds, then the write is transmitted. The ACK starts a fresh
+  // readback; success is reported only when that readback matches. A write is
+  // never retried after its ACK, and never published optimistically.
+  using EstiaR32DnReadCallback = std::function<void(bool, uint8_t, uint8_t, uint8_t)>;
+  bool read_estia_r32_dn(uint16_t code, EstiaR32DnReadCallback callback);
+  bool write_estia_r32_dn(uint16_t code, int value, EstiaR32DnWriteCallback callback = {});
+  bool write_estia_r32_dn(uint16_t code, int value, int configured_min, int configured_max,
+                          EstiaR32DnWriteCallback callback = {});
+  static bool is_estia_r32_dn_writable(uint16_t code);
+  static bool is_estia_r32_dn_signed(uint16_t code);
   void set_curve_shift_select(select::Select *entity) { curve_shift_select_ = entity; }
   void set_curve_shift(int shift);
   void send_estia_tracked_(const uint8_t *frame, size_t len, uint16_t ack_dtype);
@@ -1228,6 +1308,66 @@ class ToshibaAbClimate : public Component, public uart::UARTDevice, public clima
   uint8_t estia_dn_dest_{0};
   uint32_t estia_dn_sent_ms_{0};
   EstiaDnReadCallback estia_dn_callback_;
+  bool estia_r32_dn_pending_{false};
+  bool estia_r32_dn_sent_{false};
+  uint16_t estia_r32_dn_code_{0};
+  uint32_t estia_r32_dn_queued_ms_{0};
+  std::vector<uint8_t> estia_r32_dn_request_;
+  EstiaR32DnReadCallback estia_r32_dn_callback_;
+
+  enum class EstiaR32DnWriteStage : uint8_t {
+    IDLE,
+    RANGE_READ,
+    AWAIT_TX,
+    AWAIT_ACK,
+    READBACK,
+  };
+  struct EstiaR32DnWriteRequest {
+    uint16_t code{0};
+    int value{0};
+    int configured_min{0};
+    int configured_max{0};
+    uint32_t queued_ms{0};
+    EstiaR32DnWriteCallback callback;
+  };
+  static const uint8_t ESTIA_R32_DN_WRITE_QUEUE_MAX = 4;
+  static const uint8_t ESTIA_R32_DN_WRITE_TX_ATTEMPTS = 2;
+  static const uint8_t ESTIA_R32_DN_READBACK_ATTEMPTS = 2;
+  static const uint32_t ESTIA_R32_DN_WRITE_ACK_TIMEOUT_MILLIS = 3000;
+  static const uint32_t ESTIA_R32_DN_WRITE_QUEUE_TIMEOUT_MILLIS = 45000;
+  static const EstiaR32DnSpec *estia_r32_dn_spec_(uint16_t code);
+  bool is_estia_r32_dn_request_(const std::vector<uint8_t> &raw) const;
+  bool has_recent_estia_r32_raw_dn_tx_() const;
+  bool begin_estia_r32_dn_read_(uint16_t code, EstiaR32DnReadCallback callback);
+  EstiaR32DnReadCallback take_estia_r32_dn_read_();
+  bool write_estia_r32_dn_impl_(uint16_t code, int value, int configured_min, int configured_max,
+                                EstiaR32DnWriteCallback callback);
+  void start_next_estia_r32_dn_write_();
+  void handle_estia_r32_dn_range_read_(bool success, uint8_t current, uint8_t maximum, uint8_t minimum);
+  void handle_estia_r32_dn_write_ack_();
+  void start_estia_r32_dn_readback_();
+  void handle_estia_r32_dn_readback_(bool success, uint8_t current);
+  void finish_estia_r32_dn_write_(EstiaR32DnWriteResult result, uint8_t raw_value, bool has_raw_value);
+  void cancel_estia_r32_dn_transaction_(const char *reason);
+  void send_estia_r32_dn_write_frame_();
+  optional<uint32_t> estia_r32_last_raw_dn_tx_ms_;
+  EstiaR32DnWriteStage estia_r32_dn_write_stage_{EstiaR32DnWriteStage::IDLE};
+  std::vector<EstiaR32DnWriteRequest> estia_r32_dn_write_queue_;
+  EstiaR32DnWriteCallback estia_r32_dn_write_callback_;
+  std::vector<uint8_t> estia_r32_dn_write_frame_;
+  uint16_t estia_r32_dn_write_code_{0};
+  int estia_r32_dn_write_value_{0};
+  int estia_r32_dn_write_configured_min_{0};
+  int estia_r32_dn_write_configured_max_{0};
+  uint8_t estia_r32_dn_write_tx_attempts_{0};
+  uint8_t estia_r32_dn_readback_attempts_{0};
+  uint32_t estia_r32_dn_write_sent_ms_{0};
+  uint32_t estia_r32_dn_write_ready_ms_{0};
+  uint8_t estia_r32_dn_write_last_readback_{0};
+  bool estia_r32_dn_write_has_readback_{false};
+  int estia_r32_dn_write_device_min_{0};
+  int estia_r32_dn_write_device_max_{0};
+  bool estia_r32_dn_write_has_device_range_{false};
   bool begin_remote_error_autoreset_();
   void update_remote_error_(bool active);
   void update_estia_demand_(uint8_t ai1, uint8_t ai2, uint8_t ai3);

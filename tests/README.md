@@ -82,8 +82,23 @@ includes the native API to compile unknown-state notifications.
 
 The host suite also checks first-generation DN read/write frames, query
 serialization, timeout recovery, reply checksums/addresses/codes, signed curve
-shift values and read-only/boot guards. Configuration checks cover the optional
-`curve_shift` entity and reject other frame formats. Compile its ESP8266 path with:
+shift values and read-only/boot guards. A0/R32 checks cover the F5 read
+request, reply matching by source/destination/code, signed raw values and read
+timeouts before or after transmission. The write transaction checks use a
+recording fake UART and cover the fresh range read, wrong pre-TX ACK, write
+tracking only after actual TX, ACK then fresh readback, a device maximum that
+narrows the configured range, observed mismatch followed by a readback
+timeout, bounded queue/bus waits, late ACK before retry, raw DN request
+isolation, signed DN27 -5..5 and DN22 -40..20, the number entity
+publishing only the verified value, an ordinary A0 command in flight, and
+address collisions that cancel an unsent read or an active range read. Invalid
+manual ranges, unsupported writable codes and the finite four-write queue are
+checked directly. The native `read_dn` / `write_dn` action checks include
+their diagnostic result text sensor, wrapped/negative codes before narrowing,
+and decimal 20 selecting DN 0x14. Configuration checks cover the optional
+`curve_shift` entity, every supported `number` DN code and manual range,
+signed/unsigned mismatch rejection, the decimal-20 regression, the native
+action codegen and their frame-format rules. Compile its ESP8266 path with:
 
 ```sh
 esphome compile tests/estia_curve_esp8266.yaml
