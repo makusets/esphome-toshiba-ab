@@ -871,12 +871,17 @@ void ToshibaAbClimate::handle_remote_address_collision_(uint8_t address, const c
   if (next > max_address) {
     this->remote_address_available_ = false;
     this->announce_ack_received_ = false;
+    if (a0) this->cancel_estia_r32_dn_transaction_("remote address exhausted");
     ESP_LOGW(TAG, "No unused remote address remains through 0x%02X; suppressing remote transmissions", max_address);
     return;
   }
   this->remote_address_ = next;
   this->remote_address_available_ = true;
-  if (a0) this->estia_source_address_ = next;
+  if (a0) {
+    this->estia_source_address_ = next;
+    this->estia_r32_last_raw_dn_tx_ms_.reset();
+    this->cancel_estia_r32_dn_transaction_("remote address collision");
+  }
   if (estia || a0) {
     ESP_LOGI(TAG, "%s at 0x%02X; switching to remote address 0x%02X", reason, old, next);
     return;
@@ -1561,7 +1566,6 @@ void ToshibaAbEstiaDnNumber::request_read_() {
             }
             this->publish_state(decoded);
           })) {
-    this->read_retry_attempts_ = 0;
     this->cancel_timeout("dn_read_retry");
     return;
   }
@@ -1586,34 +1590,52 @@ void ToshibaAbEstiaDnNumber::control(float value) {
     ESP_LOGW(TAG, "DN%03X write skipped in read-only mode", this->dn_code_);
     return;
   }
-  if (!this->parent_->write_estia_r32_dn(this->dn_code_, this->encode_value_(value))) {
-    ESP_LOGW(TAG, "DN%03X write rejected", this->dn_code_);
-  }
-  // Do not publish optimistically. Read the value back after the write has
-  // reached the unit; the read helper serializes with other DN queries. Doing
-  // this after a rejected write also restores the unit's actual value.
-  this->set_timeout("dn_readback", 1000, [this]() { this->request_read_(); });
-}
-
-uint8_t ToshibaAbEstiaDnNumber::encode_value_(float value) const {
   const float minimum = this->traits.get_min_value();
   const float maximum = this->traits.get_max_value();
-  if (!std::isfinite(minimum) || !std::isfinite(maximum)) return 0;
-  float clamped = std::isfinite(value) ? value : minimum;
-  if (std::isfinite(minimum) && clamped < minimum) clamped = minimum;
-  if (std::isfinite(maximum) && clamped > maximum) clamped = maximum;
-
-  long raw = std::lround(clamped);
-  if (minimum < 0.0f) {
-    raw = std::min<long>(127, std::max<long>(-128, raw));
-    return static_cast<uint8_t>(static_cast<int8_t>(raw));
+  if (!std::isfinite(minimum) || !std::isfinite(maximum) ||
+      minimum < -128 || maximum > 255 || minimum != std::trunc(minimum) ||
+      maximum != std::trunc(maximum) || !std::isfinite(value) ||
+      value != std::trunc(value) || value < minimum || value > maximum) {
+    ESP_LOGW(TAG, "DN%03X write ignored: expected an integer in %.3f..%.3f, got %.3f",
+             this->dn_code_, minimum, maximum, value);
+    return;
   }
-  raw = std::min<long>(255, std::max<long>(0, raw));
-  return static_cast<uint8_t>(raw);
+
+  // Do not publish optimistically. The parent reads a fresh device range,
+  // sends the write only when the value fits, waits for the ACK after actual
+  // TX, and reports success only after a matching readback.
+  if (!this->parent_->write_estia_r32_dn(
+          this->dn_code_, static_cast<int>(value), static_cast<int>(minimum), static_cast<int>(maximum),
+          [this](const EstiaR32DnWriteOutcome &outcome) {
+            switch (outcome.result) {
+              case EstiaR32DnWriteResult::OK:
+                this->read_retry_attempts_ = 0;
+                if (outcome.has_raw_value) this->publish_state(this->decode_value_(outcome.raw_value));
+                ESP_LOGI(TAG, "DN%03X write verified", this->dn_code_);
+                break;
+              case EstiaR32DnWriteResult::RANGE:
+                if (outcome.has_raw_value) this->publish_state(this->decode_value_(outcome.raw_value));
+                ESP_LOGW(TAG, "DN%03X write rejected by the device range %d..%d", this->dn_code_,
+                         outcome.device_min, outcome.device_max);
+                break;
+              case EstiaR32DnWriteResult::READBACK_MISMATCH:
+                if (outcome.has_raw_value) this->publish_state(this->decode_value_(outcome.raw_value));
+                ESP_LOGW(TAG, "DN%03X write was acknowledged but not applied", this->dn_code_);
+                break;
+              case EstiaR32DnWriteResult::TIMEOUT:
+                ESP_LOGW(TAG, "DN%03X write timed out without a matching readback", this->dn_code_);
+                break;
+              case EstiaR32DnWriteResult::CANCELLED:
+                ESP_LOGW(TAG, "DN%03X write cancelled", this->dn_code_);
+                break;
+            }
+          })) {
+    ESP_LOGW(TAG, "DN%03X write rejected", this->dn_code_);
+  }
 }
 
 float ToshibaAbEstiaDnNumber::decode_value_(uint8_t value) const {
-  if (this->traits.get_min_value() < 0.0f)
+  if (ToshibaAbClimate::is_estia_r32_dn_signed(this->dn_code_))
     return static_cast<float>(static_cast<int8_t>(value));
   return static_cast<float>(value);
 }
@@ -3062,15 +3084,12 @@ bool ToshibaAbClimate::receive_data_frame(const struct DataFrame *frame) {
         ESP_LOGV(TAG, "Ignoring A0 DN%03X reply from 0x%04X to 0x%04X", code, source, destination);
       } else if (!this->estia_r32_dn_pending_ || !this->estia_r32_dn_sent_) {
         ESP_LOGV(TAG, "Ignoring unsolicited A0 DN%03X reply", code);
-      } else if (millis() - this->estia_r32_dn_sent_ms_ >= ESTIA_DN_READ_TIMEOUT_MILLIS) {
+      } else if (millis() - this->estia_r32_dn_queued_ms_ >= ESTIA_DN_READ_TIMEOUT_MILLIS) {
         ESP_LOGV(TAG, "Ignoring late A0 DN%03X reply", code);
       } else if (code != this->estia_r32_dn_code_) {
         ESP_LOGV(TAG, "Ignoring A0 DN%03X reply while DN%03X is pending", code, this->estia_r32_dn_code_);
       } else {
-        this->estia_r32_dn_pending_ = false;
-        this->estia_r32_dn_request_.clear();
-        auto callback = std::move(this->estia_r32_dn_callback_);
-        this->estia_r32_dn_callback_ = {};
+        auto callback = this->take_estia_r32_dn_read_();
         ESP_LOGD(TAG, "DN%03X read current=%u max=%u min=%u", code, frame->raw[11], frame->raw[12],
                  frame->raw[13]);
         if (callback) callback(true, frame->raw[11], frame->raw[12], frame->raw[13]);
@@ -3090,8 +3109,16 @@ bool ToshibaAbClimate::receive_data_frame(const struct DataFrame *frame) {
       uint16_t acked_dtype = (frame->raw[9] << 8) | frame->raw[10];
       ESP_LOGD(TAG, "ACK for dtype %02X:%02X", frame->raw[9], frame->raw[10]);
 
-      // Clear pending command if this ACK matches
-      if (!estia_pending_cmd_.empty() && acked_dtype == estia_pending_ack_dtype_) {
+      // ACK 00:15 belongs to the DN write transaction. It only completes the
+      // ACK phase for a write that was actually transmitted; an ACK that
+      // arrives before TX must not touch the DN state.
+      const bool is_dn_write_ack = acked_dtype == 0x0015;
+      if (is_dn_write_ack) {
+        this->handle_estia_r32_dn_write_ack_();
+      }
+      // Clear pending command if this ACK matches an ordinary A0 command.
+      if (!is_dn_write_ack && !estia_pending_cmd_.empty() &&
+          acked_dtype == estia_pending_ack_dtype_) {
         ESP_LOGD(TAG, "Command acknowledged (attempt %u)", estia_cmd_attempts_);
         estia_pending_cmd_.clear();
         estia_cmd_attempts_ = 0;
@@ -3314,6 +3341,9 @@ void ToshibaAbClimate::loop() {
   if (bus_can_send) {
     // Do not start a sensor reply timeout while transmission is held off.
     this->drain_sensor_query_queue_();
+    // Start a DN transaction only when its range read can be queued for this
+    // same idle window; otherwise it would age in the raw queue.
+    this->start_next_estia_r32_dn_write_();
     optional<DataFrame> frame_to_send{};
     bool sending_fault_refresh = false;
 
@@ -3349,7 +3379,12 @@ void ToshibaAbClimate::loop() {
     }
 
     if (!frame_to_send.has_value() && !this->last_unconfirmed_command_.has_value() &&
-        !this->raw_write_queue_.empty()) {
+        this->estia_pending_cmd_.empty() &&
+        this->estia_r32_dn_write_stage_ == EstiaR32DnWriteStage::AWAIT_TX) {
+      // The write frame is tracked only here, after it has actually gone out.
+      this->send_estia_r32_dn_write_frame_();
+    } else if (!frame_to_send.has_value() && !this->last_unconfirmed_command_.has_value() &&
+               !this->raw_write_queue_.empty()) {
       last_sent_frame_millis_ = now;
       auto raw_frame = this->raw_write_queue_.front();
       this->raw_write_queue_.pop();
@@ -3372,7 +3407,8 @@ void ToshibaAbClimate::loop() {
       if (this->is_estia_r32() && this->estia_r32_dn_pending_ && !this->estia_r32_dn_sent_ &&
           raw_frame == this->estia_r32_dn_request_) {
         this->estia_r32_dn_sent_ = true;
-        this->estia_r32_dn_sent_ms_ = now;
+      } else if (this->is_estia_r32() && this->is_estia_r32_dn_request_(raw_frame)) {
+        this->estia_r32_last_raw_dn_tx_ms_ = this->last_sent_frame_millis_;
       }
 
       if (this->raw_write_queue_.empty() && this->write_queue_.empty()) {
@@ -4044,11 +4080,7 @@ void ToshibaAbClimate::set_read_only(bool en) {
   this->estia_pending_ack_dtype_ = 0;
   this->estia_cmd_attempts_ = 0;
   this->estia_cmd_sent_ms_ = 0;
-  this->estia_r32_dn_pending_ = false;
-  this->estia_r32_dn_request_.clear();
-  auto dn_callback = std::move(this->estia_r32_dn_callback_);
-  this->estia_r32_dn_callback_ = {};
-  if (dn_callback) dn_callback(false, 0, 0, 0);
+  this->cancel_estia_r32_dn_transaction_("read-only mode");
 }
 
 bool ToshibaAbClimate::enqueue_command_(const DataFrame &command) {
@@ -4193,6 +4225,12 @@ bool ToshibaAbClimate::send_raw_frame_from_text(const std::string &frame_text) {
     ESP_LOGW(TAG, "Raw frame is empty, nothing queued");
     return false;
   }
+  if (this->is_estia_r32() && this->is_estia_r32_dn_request_(raw_frame) &&
+      (this->estia_r32_dn_pending_ || this->estia_r32_dn_write_stage_ != EstiaR32DnWriteStage::IDLE ||
+       !this->estia_r32_dn_write_queue_.empty())) {
+    ESP_LOGW(TAG, "Raw DN request rejected while a managed DN operation is pending");
+    return false;
+  }
 
   std::string payload;
   payload.reserve(raw_frame.size() * 3 - 1);
@@ -4226,9 +4264,9 @@ static uint16_t estia_crc16(const uint8_t *data, size_t len) {
   return crc;
 }
 
-bool ToshibaAbClimate::send_estia_tracked_(const uint8_t *frame, size_t len, uint16_t ack_dtype) {
+void ToshibaAbClimate::send_estia_tracked_(const uint8_t *frame, size_t len, uint16_t ack_dtype) {
   std::vector<uint8_t> raw(frame, frame + len);
-  if (!this->enqueue_raw_frame_(raw)) return false;
+  if (!this->enqueue_raw_frame_(raw)) return;
   // Track for ACK/retry (only for commands, not heartbeats/requests)
   if (ack_dtype != 0) {
     estia_pending_cmd_ = std::move(raw);
@@ -4236,7 +4274,6 @@ bool ToshibaAbClimate::send_estia_tracked_(const uint8_t *frame, size_t len, uin
     estia_cmd_attempts_ = 1;
     estia_cmd_sent_ms_ = millis();
   }
-  return true;
 }
 
 void ToshibaAbClimate::send_estia_setpoint(float target_temp, climate::ClimateMode mode, uint8_t zone) {
@@ -4842,14 +4879,42 @@ void ToshibaAbClimate::update_estia_dn_() {
     this->estia_dn_callback_ = {};
     if (callback) callback(false, 0);
   }
-  if (this->estia_r32_dn_pending_ && this->estia_r32_dn_sent_ &&
-      now - this->estia_r32_dn_sent_ms_ >= ESTIA_DN_READ_TIMEOUT_MILLIS) {
-    this->estia_r32_dn_pending_ = false;
-    this->estia_r32_dn_request_.clear();
-    auto callback = std::move(this->estia_r32_dn_callback_);
-    this->estia_r32_dn_callback_ = {};
-    ESP_LOGW(TAG, "DN%03X read timed out", this->estia_r32_dn_code_);
+  if (this->estia_r32_dn_pending_ &&
+      now - this->estia_r32_dn_queued_ms_ >= ESTIA_DN_READ_TIMEOUT_MILLIS) {
+    const uint16_t code = this->estia_r32_dn_code_;
+    const bool was_sent = this->estia_r32_dn_sent_;
+    auto callback = this->take_estia_r32_dn_read_();
+    ESP_LOGW(TAG, "DN%03X read timed out %s", code,
+             was_sent ? "after transmission" : "before transmission");
     if (callback) callback(false, 0, 0, 0);
+  }
+  if (this->estia_r32_dn_write_stage_ == EstiaR32DnWriteStage::AWAIT_ACK &&
+      now - this->estia_r32_dn_write_sent_ms_ >= ESTIA_R32_DN_WRITE_ACK_TIMEOUT_MILLIS) {
+    if (this->estia_r32_dn_write_tx_attempts_ < ESTIA_R32_DN_WRITE_TX_ATTEMPTS) {
+      ESP_LOGW(TAG, "DN%03X write ACK timeout; retry %u/%u", this->estia_r32_dn_write_code_,
+               static_cast<unsigned>(this->estia_r32_dn_write_tx_attempts_ + 1),
+               static_cast<unsigned>(ESTIA_R32_DN_WRITE_TX_ATTEMPTS));
+      this->estia_r32_dn_write_stage_ = EstiaR32DnWriteStage::AWAIT_TX;
+      this->estia_r32_dn_write_ready_ms_ = now;
+    } else {
+      ESP_LOGW(TAG, "DN%03X write not acknowledged after %u attempts",
+               this->estia_r32_dn_write_code_,
+               static_cast<unsigned>(this->estia_r32_dn_write_tx_attempts_));
+      this->finish_estia_r32_dn_write_(EstiaR32DnWriteResult::TIMEOUT, 0, false);
+    }
+  }
+  if (this->estia_r32_dn_write_stage_ == EstiaR32DnWriteStage::AWAIT_TX &&
+      now - this->estia_r32_dn_write_ready_ms_ >= ESTIA_DN_READ_TIMEOUT_MILLIS) {
+    ESP_LOGW(TAG, "DN%03X write timed out waiting for the bus", this->estia_r32_dn_write_code_);
+    this->finish_estia_r32_dn_write_(EstiaR32DnWriteResult::TIMEOUT, 0, false);
+  }
+  while (!this->estia_r32_dn_write_queue_.empty() &&
+         millis() - this->estia_r32_dn_write_queue_.front().queued_ms >=
+             ESTIA_R32_DN_WRITE_QUEUE_TIMEOUT_MILLIS) {
+    auto request = std::move(this->estia_r32_dn_write_queue_.front());
+    this->estia_r32_dn_write_queue_.erase(this->estia_r32_dn_write_queue_.begin());
+    ESP_LOGW(TAG, "DN%03X write timed out in queue", request.code);
+    if (request.callback) request.callback({EstiaR32DnWriteResult::TIMEOUT});
   }
   if (this->curve_shift_select_ == nullptr ||
       (!this->curve_shift_refresh_ && now - this->last_curve_shift_poll_ms_ < ESTIA_CURVE_SHIFT_POLL_MILLIS)) return;
@@ -4882,10 +4947,51 @@ void ToshibaAbClimate::decode_estia_first_gen_dn_(const DataFrame *frame) {
 }
 
 
-bool ToshibaAbClimate::read_estia_r32_dn(uint16_t code, EstiaR32DnReadCallback callback) {
-  if (this->read_only_ || !this->is_estia_r32() || this->estia_r32_dn_pending_ ||
-      this->is_initial_frame_send_block_active_(millis())) return false;
-  if (code > 0x0FFF) return false;
+// A0/R32 DN codes supported by the write helper and the numeric domain
+// from the Toshiba service manual table. Codes outside this table remain
+// readable through the diagnostic action but are never written by the helpers.
+static const EstiaR32DnSpec ESTIA_R32_DN_SPECS[] = {
+    {0x09, 40, 80, false},  // DHW boost target
+    {0x1A, 37, 65, false},  // Zone 1 heating upper limit; model max is 55 or 65
+    {0x20, 20, 45, false},  // Normal DHW start
+    {0x21, 40, 65, false},  // DHW heat-pump stop temperature
+    {0x22, -40, 20, true},  // Outdoor priority crossover
+    {0x25, 0, 15, false},   // Cold-weather DHW compensation
+    {0x27, -5, 5, true},    // Heating curve shift
+};
+
+static int estia_r32_dn_decode_byte(uint8_t raw, bool is_signed) {
+  return is_signed ? static_cast<int>(static_cast<int8_t>(raw)) : static_cast<int>(raw);
+}
+
+const EstiaR32DnSpec *ToshibaAbClimate::estia_r32_dn_spec_(uint16_t code) {
+  for (const auto &spec : ESTIA_R32_DN_SPECS) {
+    if (spec.code == code) return &spec;
+  }
+  return nullptr;
+}
+
+bool ToshibaAbClimate::is_estia_r32_dn_writable(uint16_t code) {
+  return ToshibaAbClimate::estia_r32_dn_spec_(code) != nullptr;
+}
+
+bool ToshibaAbClimate::is_estia_r32_dn_signed(uint16_t code) {
+  const auto *spec = ToshibaAbClimate::estia_r32_dn_spec_(code);
+  return spec != nullptr && spec->is_signed;
+}
+
+bool ToshibaAbClimate::is_estia_r32_dn_request_(const std::vector<uint8_t> &raw) const {
+  return this->is_a0_controller_frame_(raw) && raw[9] == 0x00 &&
+         ((raw[2] == 0x15 && raw[10] == 0x14) || (raw[2] == 0x11 && raw[10] == 0x15));
+}
+
+bool ToshibaAbClimate::has_recent_estia_r32_raw_dn_tx_() const {
+  return this->estia_r32_last_raw_dn_tx_ms_.has_value() &&
+         millis() - *this->estia_r32_last_raw_dn_tx_ms_ < ESTIA_DN_READ_TIMEOUT_MILLIS;
+}
+
+bool ToshibaAbClimate::begin_estia_r32_dn_read_(uint16_t code, EstiaR32DnReadCallback callback) {
+  if (this->estia_r32_dn_pending_) return false;
 
   const uint16_t src = this->estia_source_address_;
   const uint16_t dst = this->estia_master_address_;
@@ -4907,44 +5013,323 @@ bool ToshibaAbClimate::read_estia_r32_dn(uint16_t code, EstiaR32DnReadCallback c
   this->estia_r32_dn_pending_ = true;
   this->estia_r32_dn_sent_ = false;
   this->estia_r32_dn_code_ = code;
+  this->estia_r32_dn_queued_ms_ = millis();
   this->estia_r32_dn_request_ = std::move(request);
   this->estia_r32_dn_callback_ = std::move(callback);
   ESP_LOGD(TAG, "Read DN%03X request queued", code);
   return true;
 }
 
-bool ToshibaAbClimate::write_estia_r32_dn(uint16_t code, uint8_t value) {
+ToshibaAbClimate::EstiaR32DnReadCallback ToshibaAbClimate::take_estia_r32_dn_read_() {
+  if (!this->estia_r32_dn_pending_) return {};
+  if (!this->estia_r32_dn_sent_) {
+    // Prevent an expired query from later reaching the wire, where its reply
+    // could be confused with a new request for the same DN.
+    std::queue<std::vector<uint8_t>> retained;
+    while (!this->raw_write_queue_.empty()) {
+      auto frame = std::move(this->raw_write_queue_.front());
+      this->raw_write_queue_.pop();
+      if (frame != this->estia_r32_dn_request_) retained.push(std::move(frame));
+    }
+    this->raw_write_queue_ = std::move(retained);
+  }
+  this->estia_r32_dn_pending_ = false;
+  this->estia_r32_dn_sent_ = false;
+  this->estia_r32_dn_request_.clear();
+  auto callback = std::move(this->estia_r32_dn_callback_);
+  this->estia_r32_dn_callback_ = {};
+  return callback;
+}
+
+bool ToshibaAbClimate::read_estia_r32_dn(uint16_t code, EstiaR32DnReadCallback callback) {
   if (this->read_only_ || !this->is_estia_r32() ||
-      this->is_initial_frame_send_block_active_(millis())) return false;
-  if (code > 0x0FFF) return false;
-  if (code == 0x6BC || code == 0x6BD || code == 0x6D2) {
-    ESP_LOGW(TAG, "Refusing to write safety-critical DN%03X", code);
+      this->is_initial_frame_send_block_active_(millis()) || code > 0x0FFF)
+    return false;
+  // A write owns the DN channel from its range read through the final readback.
+  if (this->estia_r32_dn_write_stage_ != EstiaR32DnWriteStage::IDLE ||
+      !this->estia_r32_dn_write_queue_.empty()) {
+    ESP_LOGW(TAG, "Refusing DN%03X read while a DN write transaction is active", code);
     return false;
   }
-  // A DN write shares the single ACK/retry slot with the other A0 commands.
-  // Do not silently replace an outstanding command's retry state.
-  if (!this->estia_pending_cmd_.empty()) {
-    ESP_LOGW(TAG, "Refusing DN%03X write while another command awaits ACK", code);
+  if (this->has_recent_estia_r32_raw_dn_tx_()) return false;
+  auto queued = this->raw_write_queue_;
+  while (!queued.empty()) {
+    if (this->is_estia_r32_dn_request_(queued.front())) return false;
+    queued.pop();
+  }
+  return this->begin_estia_r32_dn_read_(code, std::move(callback));
+}
+
+bool ToshibaAbClimate::write_estia_r32_dn(uint16_t code, int value, EstiaR32DnWriteCallback callback) {
+  const auto *spec = ToshibaAbClimate::estia_r32_dn_spec_(code);
+  if (spec == nullptr) {
+    ESP_LOGW(TAG, "Refusing DN%03X write: not a supported writable service code", code);
     return false;
+  }
+  return this->write_estia_r32_dn_impl_(code, value, spec->min_value, spec->max_value,
+                                       std::move(callback));
+}
+
+bool ToshibaAbClimate::write_estia_r32_dn(uint16_t code, int value, int configured_min, int configured_max,
+                                         EstiaR32DnWriteCallback callback) {
+  return this->write_estia_r32_dn_impl_(code, value, configured_min, configured_max, std::move(callback));
+}
+
+bool ToshibaAbClimate::write_estia_r32_dn_impl_(uint16_t code, int value, int configured_min,
+                                                int configured_max, EstiaR32DnWriteCallback callback) {
+  if (this->read_only_ || !this->is_estia_r32() || !this->remote_address_available_ ||
+      this->is_initial_frame_send_block_active_(millis()))
+    return false;
+  const auto *spec = ToshibaAbClimate::estia_r32_dn_spec_(code);
+  if (spec == nullptr) {
+    ESP_LOGW(TAG, "Refusing DN%03X write: not a supported writable service code", code);
+    return false;
+  }
+  if (configured_min > configured_max || configured_min < spec->min_value ||
+      configured_max > spec->max_value) {
+    ESP_LOGW(TAG, "Refusing DN%03X write: configured range %d..%d exceeds %d..%d", code,
+             configured_min, configured_max, spec->min_value, spec->max_value);
+    return false;
+  }
+  if (value < configured_min || value > configured_max) {
+    ESP_LOGW(TAG, "Refusing DN%03X=%d write: outside configured range %d..%d", code, value,
+             configured_min, configured_max);
+    return false;
+  }
+  if (this->estia_r32_dn_write_queue_.size() >= ESTIA_R32_DN_WRITE_QUEUE_MAX) {
+    ESP_LOGW(TAG, "Refusing DN%03X=%d write: DN write queue is full", code, value);
+    return false;
+  }
+
+  EstiaR32DnWriteRequest request;
+  request.code = code;
+  request.value = value;
+  request.configured_min = configured_min;
+  request.configured_max = configured_max;
+  request.queued_ms = millis();
+  request.callback = std::move(callback);
+  this->estia_r32_dn_write_queue_.push_back(std::move(request));
+  ESP_LOGD(TAG, "DN%03X=%d write queued (%u waiting)", code, value,
+           static_cast<unsigned>(this->estia_r32_dn_write_queue_.size()));
+  return true;
+}
+
+void ToshibaAbClimate::start_next_estia_r32_dn_write_() {
+  if (this->estia_r32_dn_write_stage_ != EstiaR32DnWriteStage::IDLE ||
+      this->estia_r32_dn_write_queue_.empty())
+    return;
+  if (this->read_only_ || !this->is_estia_r32() ||
+      this->is_initial_frame_send_block_active_(millis()) || !this->remote_address_available_)
+    return;
+  // Serialize the whole transaction with ordinary A0 commands. A queued DN
+  // write waits for the ordinary command's ACK or bounded retry to finish, and
+  // for the raw queue to drain so its range read is not aged behind old frames.
+  if (!this->estia_pending_cmd_.empty() || this->last_unconfirmed_command_.has_value() ||
+      this->estia_r32_dn_pending_ || !this->raw_write_queue_.empty() ||
+      !this->write_queue_.empty() || this->has_recent_estia_r32_raw_dn_tx_())
+    return;
+
+  auto request = std::move(this->estia_r32_dn_write_queue_.front());
+  this->estia_r32_dn_write_queue_.erase(this->estia_r32_dn_write_queue_.begin());
+  this->estia_r32_dn_write_code_ = request.code;
+  this->estia_r32_dn_write_value_ = request.value;
+  this->estia_r32_dn_write_configured_min_ = request.configured_min;
+  this->estia_r32_dn_write_configured_max_ = request.configured_max;
+  this->estia_r32_dn_write_callback_ = std::move(request.callback);
+  this->estia_r32_dn_write_tx_attempts_ = 0;
+  this->estia_r32_dn_readback_attempts_ = 0;
+  this->estia_r32_dn_write_frame_.clear();
+  this->estia_r32_dn_write_last_readback_ = 0;
+  this->estia_r32_dn_write_has_readback_ = false;
+  this->estia_r32_dn_write_device_min_ = 0;
+  this->estia_r32_dn_write_device_max_ = 0;
+  this->estia_r32_dn_write_has_device_range_ = false;
+  this->estia_r32_dn_write_stage_ = EstiaR32DnWriteStage::RANGE_READ;
+  if (!this->begin_estia_r32_dn_read_(
+          request.code,
+          [this](bool success, uint8_t current, uint8_t maximum, uint8_t minimum) {
+            this->handle_estia_r32_dn_range_read_(success, current, maximum, minimum);
+          })) {
+    ESP_LOGW(TAG, "DN%03X write could not start its range read", request.code);
+    this->finish_estia_r32_dn_write_(EstiaR32DnWriteResult::CANCELLED, 0, false);
+  }
+}
+
+void ToshibaAbClimate::handle_estia_r32_dn_range_read_(bool success, uint8_t current, uint8_t maximum,
+                                                       uint8_t minimum) {
+  if (this->estia_r32_dn_write_stage_ != EstiaR32DnWriteStage::RANGE_READ) return;
+  if (!success) {
+    this->finish_estia_r32_dn_write_(EstiaR32DnWriteResult::TIMEOUT, 0, false);
+    return;
+  }
+
+  const auto *spec = ToshibaAbClimate::estia_r32_dn_spec_(this->estia_r32_dn_write_code_);
+  if (spec == nullptr) {
+    this->finish_estia_r32_dn_write_(EstiaR32DnWriteResult::CANCELLED, 0, false);
+    return;
+  }
+
+  const int device_min = estia_r32_dn_decode_byte(minimum, spec->is_signed);
+  const int device_max = estia_r32_dn_decode_byte(maximum, spec->is_signed);
+  const int device_current = estia_r32_dn_decode_byte(current, spec->is_signed);
+  this->estia_r32_dn_write_device_min_ = device_min;
+  this->estia_r32_dn_write_device_max_ = device_max;
+  this->estia_r32_dn_write_has_device_range_ = true;
+
+  if (device_min > device_max) {
+    ESP_LOGW(TAG, "DN%03X returned an inverted device range %d..%d", this->estia_r32_dn_write_code_,
+             device_min, device_max);
+    this->finish_estia_r32_dn_write_(EstiaR32DnWriteResult::RANGE, current, true);
+    return;
+  }
+
+  const int lower = std::max({device_min, spec->min_value, this->estia_r32_dn_write_configured_min_});
+  const int upper = std::min({device_max, spec->max_value, this->estia_r32_dn_write_configured_max_});
+  if (lower > upper || this->estia_r32_dn_write_value_ < lower ||
+      this->estia_r32_dn_write_value_ > upper) {
+    ESP_LOGW(TAG, "DN%03X=%d is outside the writable range %d..%d (device %d..%d)",
+             this->estia_r32_dn_write_code_, this->estia_r32_dn_write_value_, lower, upper, device_min,
+             device_max);
+    this->finish_estia_r32_dn_write_(EstiaR32DnWriteResult::RANGE, current, true);
+    return;
   }
 
   const uint16_t src = this->estia_source_address_;
   const uint16_t dst = this->estia_master_address_;
-  const uint8_t hi = static_cast<uint8_t>(code >> 8);
-  const uint8_t lo = static_cast<uint8_t>(code & 0xFF);
+  const uint8_t hi = static_cast<uint8_t>(this->estia_r32_dn_write_code_ >> 8);
+  const uint8_t lo = static_cast<uint8_t>(this->estia_r32_dn_write_code_ & 0xFF);
   uint8_t frame[16] = {
     0xA0, 0x00, 0x11, 0x0A, 0x00,
     static_cast<uint8_t>(src >> 8), static_cast<uint8_t>(src & 0xFF),
     static_cast<uint8_t>(dst >> 8), static_cast<uint8_t>(dst & 0xFF),
-    0x00, 0x15, hi, lo, value, 0x00, 0x00
+    0x00, 0x15, hi, lo, static_cast<uint8_t>(this->estia_r32_dn_write_value_), 0x00, 0x00
   };
   const size_t crc_len = sizeof(frame) - 2;
   const uint16_t crc = estia_crc16(frame, crc_len);
   frame[crc_len] = static_cast<uint8_t>(crc >> 8);
   frame[crc_len + 1] = static_cast<uint8_t>(crc & 0xFF);
-  if (!this->send_estia_tracked_(frame, sizeof(frame), 0x0015)) return false;
-  ESP_LOGI(TAG, "Write DN%03X=%u request sent", code, value);
-  return true;
+  this->estia_r32_dn_write_frame_.assign(frame, frame + sizeof(frame));
+  this->estia_r32_dn_write_stage_ = EstiaR32DnWriteStage::AWAIT_TX;
+  this->estia_r32_dn_write_ready_ms_ = millis();
+  ESP_LOGD(TAG, "DN%03X=%d range %d..%d (current %d) accepted; write armed",
+           this->estia_r32_dn_write_code_, this->estia_r32_dn_write_value_, lower, upper,
+           device_current);
+}
+
+void ToshibaAbClimate::send_estia_r32_dn_write_frame_() {
+  const auto &frame = this->estia_r32_dn_write_frame_;
+  log_raw_data("Estia DN TX", frame.data(), frame.size());
+  this->remember_tx_frame_for_echo_(frame.data(), frame.size(), false);
+  this->write_bus_frame_(frame.data(), frame.size());
+  this->estia_r32_dn_write_tx_attempts_++;
+  this->estia_r32_dn_write_sent_ms_ = millis();
+  this->estia_r32_dn_write_stage_ = EstiaR32DnWriteStage::AWAIT_ACK;
+  ESP_LOGD(TAG, "TX DN%03X=%d (attempt %u/%u)", this->estia_r32_dn_write_code_,
+           this->estia_r32_dn_write_value_, static_cast<unsigned>(this->estia_r32_dn_write_tx_attempts_),
+           static_cast<unsigned>(ESTIA_R32_DN_WRITE_TX_ATTEMPTS));
+}
+
+void ToshibaAbClimate::handle_estia_r32_dn_write_ack_() {
+  const bool retry_pending = this->estia_r32_dn_write_stage_ == EstiaR32DnWriteStage::AWAIT_TX &&
+                             this->estia_r32_dn_write_tx_attempts_ > 0;
+  if (this->estia_r32_dn_write_stage_ != EstiaR32DnWriteStage::AWAIT_ACK && !retry_pending) {
+    ESP_LOGV(TAG, "Ignoring DN write ACK without a transmitted write awaiting it");
+    return;
+  }
+  ESP_LOGD(TAG, "DN%03X write ACK; verifying with a fresh readback",
+           this->estia_r32_dn_write_code_);
+  this->estia_r32_dn_write_stage_ = EstiaR32DnWriteStage::READBACK;
+  this->estia_r32_dn_readback_attempts_ = 0;
+  this->start_estia_r32_dn_readback_();
+}
+
+void ToshibaAbClimate::start_estia_r32_dn_readback_() {
+  this->estia_r32_dn_readback_attempts_++;
+  if (this->begin_estia_r32_dn_read_(
+          this->estia_r32_dn_write_code_,
+          [this](bool success, uint8_t current, uint8_t, uint8_t) {
+            this->handle_estia_r32_dn_readback_(success, current);
+          }))
+    return;
+  ESP_LOGW(TAG, "DN%03X readback could not be queued", this->estia_r32_dn_write_code_);
+  this->finish_estia_r32_dn_write_(
+      this->estia_r32_dn_write_has_readback_ ? EstiaR32DnWriteResult::READBACK_MISMATCH
+                                            : EstiaR32DnWriteResult::TIMEOUT,
+      this->estia_r32_dn_write_last_readback_, this->estia_r32_dn_write_has_readback_);
+}
+
+void ToshibaAbClimate::handle_estia_r32_dn_readback_(bool success, uint8_t current) {
+  if (this->estia_r32_dn_write_stage_ != EstiaR32DnWriteStage::READBACK) return;
+  if (success) {
+    this->estia_r32_dn_write_last_readback_ = current;
+    this->estia_r32_dn_write_has_readback_ = true;
+    if (current == static_cast<uint8_t>(this->estia_r32_dn_write_value_)) {
+      this->finish_estia_r32_dn_write_(EstiaR32DnWriteResult::OK, current, true);
+      return;
+    }
+    ESP_LOGW(TAG, "DN%03X readback 0x%02X does not match written 0x%02X (attempt %u/%u)",
+             this->estia_r32_dn_write_code_, current, static_cast<uint8_t>(this->estia_r32_dn_write_value_),
+             static_cast<unsigned>(this->estia_r32_dn_readback_attempts_),
+             static_cast<unsigned>(ESTIA_R32_DN_READBACK_ATTEMPTS));
+  }
+  if (this->estia_r32_dn_readback_attempts_ < ESTIA_R32_DN_READBACK_ATTEMPTS) {
+    this->start_estia_r32_dn_readback_();
+    return;
+  }
+  // Never rewrite after the unit ACKed: report the observed value and let the
+  // caller reconcile instead of duplicating a completed write.
+  this->finish_estia_r32_dn_write_(
+      this->estia_r32_dn_write_has_readback_ ? EstiaR32DnWriteResult::READBACK_MISMATCH
+                                            : EstiaR32DnWriteResult::TIMEOUT,
+      this->estia_r32_dn_write_last_readback_, this->estia_r32_dn_write_has_readback_);
+}
+
+void ToshibaAbClimate::finish_estia_r32_dn_write_(EstiaR32DnWriteResult result, uint8_t raw_value,
+                                                  bool has_raw_value) {
+  auto callback = std::move(this->estia_r32_dn_write_callback_);
+  this->estia_r32_dn_write_callback_ = {};
+  const uint16_t code = this->estia_r32_dn_write_code_;
+  const int value = this->estia_r32_dn_write_value_;
+  const int device_min = this->estia_r32_dn_write_device_min_;
+  const int device_max = this->estia_r32_dn_write_device_max_;
+  const bool has_device_range = this->estia_r32_dn_write_has_device_range_;
+  this->estia_r32_dn_write_stage_ = EstiaR32DnWriteStage::IDLE;
+  this->estia_r32_dn_write_frame_.clear();
+  this->estia_r32_dn_write_code_ = 0;
+  this->estia_r32_dn_write_value_ = 0;
+  this->estia_r32_dn_write_tx_attempts_ = 0;
+  this->estia_r32_dn_readback_attempts_ = 0;
+  this->estia_r32_dn_write_sent_ms_ = 0;
+  this->estia_r32_dn_write_last_readback_ = 0;
+  this->estia_r32_dn_write_has_readback_ = false;
+  this->estia_r32_dn_write_device_min_ = 0;
+  this->estia_r32_dn_write_device_max_ = 0;
+  this->estia_r32_dn_write_has_device_range_ = false;
+
+  EstiaR32DnWriteOutcome outcome{result, raw_value, has_raw_value,
+                                 device_min, device_max, has_device_range};
+  if (callback) callback(outcome);
+  ESP_LOGD(TAG, "DN%03X=%d write finished with result %u", code, value, static_cast<unsigned>(result));
+}
+
+void ToshibaAbClimate::cancel_estia_r32_dn_transaction_(const char *reason) {
+  if (this->estia_r32_dn_write_stage_ == EstiaR32DnWriteStage::IDLE &&
+      this->estia_r32_dn_write_queue_.empty() && !this->estia_r32_dn_pending_)
+    return;
+  ESP_LOGW(TAG, "Cancelling DN transaction: %s", reason);
+
+  auto queued = std::move(this->estia_r32_dn_write_queue_);
+  this->estia_r32_dn_write_queue_.clear();
+  // Detach the active read before invoking any callback, so a callback that
+  // starts a new read is not cancelled by the remainder of this operation.
+  auto read_callback = this->take_estia_r32_dn_read_();
+  if (this->estia_r32_dn_write_stage_ != EstiaR32DnWriteStage::IDLE) {
+    this->finish_estia_r32_dn_write_(EstiaR32DnWriteResult::CANCELLED, 0, false);
+  }
+  if (read_callback) read_callback(false, 0, 0, 0);
+  for (auto &request : queued) {
+    if (request.callback) request.callback(EstiaR32DnWriteOutcome{EstiaR32DnWriteResult::CANCELLED});
+  }
 }
 
 void ToshibaAbClimate::estia_first_gen_reset_remote_error_() {

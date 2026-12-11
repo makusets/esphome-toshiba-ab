@@ -32,7 +32,7 @@ from esphome.const import (
     UNIT_CELSIUS,
     UNIT_HOUR,
 )
-from esphome.core import CORE
+from esphome.core import CORE, Lambda
 
 DEPENDENCIES = ["uart"]
 AUTO_LOAD = ["climate", "binary_sensor", "sensor", "select", "switch", "text_sensor"]
@@ -1074,21 +1074,35 @@ async def to_code_send_raw_frame(config, action_id, template_arg, args):
     return var
 
 
+def validate_dn_action_code(config):
+    code = config[CONF_CODE]
+    if isinstance(code, Lambda):
+        return config
+    if code > 0x0FFF:
+        raise cv.Invalid("code must be a 12-bit DN code (0x000-0xFFF)")
+    return config
+
+
 @automation.register_action(
     "toshiba_ab.read_dn",
     ToshibaAbReadDnAction,
-    cv.Schema(
-        {
-            cv.Required(CONF_ID): cv.use_id(ToshibaAbClimate),
-            cv.Required(CONF_CODE): cv.templatable(cv.hex_uint16_t),
-            cv.Optional(CONF_RESULT): cv.use_id(text_sensor.TextSensor),
-        }
+    cv.All(
+        cv.Schema(
+            {
+                cv.Required(CONF_ID): cv.use_id(ToshibaAbClimate),
+                cv.Required(CONF_CODE): cv.templatable(cv.hex_uint16_t),
+                cv.Optional(CONF_RESULT): cv.use_id(text_sensor.TextSensor),
+            }
+        ),
+        validate_dn_action_code,
     ),
     **RAW_FRAME_ACTION_OPTIONS,
 )
 async def to_code_read_dn(config, action_id, template_arg, args):
     var = cg.new_Pvariable(action_id, template_arg, await cg.get_variable(config[CONF_ID]))
-    code_ = await cg.templatable(config[CONF_CODE], args, cg.uint16)
+    # Keep the template as int so the C++ action can range-check it before any
+    # uint16_t narrowing. A decimal 20 selects DN 0x14, matching the YAML value.
+    code_ = await cg.templatable(config[CONF_CODE], args, cg.int_)
     cg.add(var.set_code(code_))
     if CONF_RESULT in config:
         cg.add(var.set_result_text_sensor(await cg.get_variable(config[CONF_RESULT])))
@@ -1098,19 +1112,22 @@ async def to_code_read_dn(config, action_id, template_arg, args):
 @automation.register_action(
     "toshiba_ab.write_dn",
     ToshibaAbWriteDnAction,
-    cv.Schema(
-        {
-            cv.Required(CONF_ID): cv.use_id(ToshibaAbClimate),
-            cv.Required(CONF_CODE): cv.templatable(cv.hex_uint16_t),
-            cv.Required(CONF_VALUE): cv.templatable(cv.int_range(min=-128, max=255)),
-            cv.Optional(CONF_RESULT): cv.use_id(text_sensor.TextSensor),
-        }
+    cv.All(
+        cv.Schema(
+            {
+                cv.Required(CONF_ID): cv.use_id(ToshibaAbClimate),
+                cv.Required(CONF_CODE): cv.templatable(cv.hex_uint16_t),
+                cv.Required(CONF_VALUE): cv.templatable(cv.int_range(min=-128, max=255)),
+                cv.Optional(CONF_RESULT): cv.use_id(text_sensor.TextSensor),
+            }
+        ),
+        validate_dn_action_code,
     ),
     **RAW_FRAME_ACTION_OPTIONS,
 )
 async def to_code_write_dn(config, action_id, template_arg, args):
     var = cg.new_Pvariable(action_id, template_arg, await cg.get_variable(config[CONF_ID]))
-    code_ = await cg.templatable(config[CONF_CODE], args, cg.uint16)
+    code_ = await cg.templatable(config[CONF_CODE], args, cg.int_)
     value_ = await cg.templatable(config[CONF_VALUE], args, cg.int_)
     cg.add(var.set_code(code_))
     cg.add(var.set_value(value_))

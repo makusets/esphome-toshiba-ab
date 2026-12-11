@@ -28,6 +28,31 @@ struct TestEstia : ToshibaAbClimate {
   bool commands_empty() const { return raw_write_queue_.empty(); }
 };
 
+struct RecordingUart : uart::UARTComponent {
+  size_t transmitted{0};
+  std::vector<std::vector<uint8_t>> writes;
+  std::vector<uint8_t> rx;
+  size_t rx_offset{0};
+  void write_array(const uint8_t *data, size_t len) override {
+    transmitted += len;
+    writes.emplace_back(data, data + len);
+  }
+  bool peek_byte(uint8_t *data) override {
+    if (!available()) return false;
+    *data = rx[rx_offset];
+    return true;
+  }
+  bool read_array(uint8_t *data, size_t len) override {
+    if (len > available()) return false;
+    std::copy_n(rx.begin() + rx_offset, len, data);
+    rx_offset += len;
+    return true;
+  }
+  size_t available() override { return rx.size() - rx_offset; }
+  uart::UARTFlushResult flush() override { return uart::UARTFlushResult::UART_FLUSH_RESULT_SUCCESS; }
+  void check_logger_conflict() override {}
+};
+
 static DataFrame frame(uint8_t type, uint16_t dtype, size_t payload_end) {
   DataFrame f{};
   f.set_estia(true);
@@ -287,6 +312,52 @@ static void dn_checks() {
   assert(!unit.write_estia_first_gen_dn(0x27, 0));
 }
 
+static void mark_bus_quiet(TestEstia &unit) {
+  const uint32_t past = millis() - 1000;
+  unit.last_received_frame_millis_ = past;
+  unit.last_sent_frame_millis_ = past;
+  unit.last_tu2c_received_frame_millis_ = past;
+  unit.last_tu2c_sent_frame_millis_ = past;
+}
+
+static void dn_tick(TestEstia &unit) {
+  mark_bus_quiet(unit);
+  unit.loop();
+}
+
+static DataFrame r32_dn_reply(uint16_t code, uint8_t current, uint8_t maximum, uint8_t minimum,
+                              uint8_t source = 0x40) {
+  DataFrame reply{};
+  reply.set_estia(true);
+  reply.set_estia_len(0x0E);
+  const uint8_t bytes[] = {0x18, 0x0E, 0x00, 0x08, 0x00, 0x00, source, 0x00, 0x14,
+                           static_cast<uint8_t>(code >> 8), static_cast<uint8_t>(code),
+                           current, maximum, minimum, 0x00, 0x00, 0x00, 0x00};
+  std::copy(std::begin(bytes), std::end(bytes), reply.raw);
+  const uint16_t crc = reply.calculate_estia_crc();
+  reply.raw[16] = static_cast<uint8_t>(crc >> 8);
+  reply.raw[17] = static_cast<uint8_t>(crc & 0xFF);
+  return reply;
+}
+
+static void dn_set_crc(DataFrame &reply) {
+  const uint16_t crc = reply.calculate_estia_crc();
+  reply.raw[16] = static_cast<uint8_t>(crc >> 8);
+  reply.raw[17] = static_cast<uint8_t>(crc & 0xFF);
+}
+
+static void receive_dn(TestEstia &unit, DataFrame frame) {
+  assert(unit.receive_data_frame(&frame));
+}
+
+static size_t dn_write_frames(const RecordingUart &uart) {
+  size_t count = 0;
+  for (const auto &write : uart.writes) {
+    if (write.size() == 16 && write[0] == 0xA0 && write[10] == 0x15) count++;
+  }
+  return count;
+}
+
 static void r32_dn_checks() {
   TestEstia unit;
   unit.set_frame_format(FrameFormat::A0);
@@ -294,7 +365,7 @@ static void r32_dn_checks() {
   unit.set_master_address(0x00);
   unit.boot_millis_ = millis();
   assert(!unit.read_estia_r32_dn(0x1A, {}));  // Boot guard.
-  assert(!unit.write_estia_r32_dn(0x1A, 0));
+  assert(!unit.write_estia_r32_dn(0x1A, 45));
   unit.boot_millis_ = millis() - INITIAL_FRAME_SEND_BLOCK_MILLIS;
   assert(!unit.read_estia_r32_dn(0x1000, {}));
 
@@ -312,41 +383,25 @@ static void r32_dn_checks() {
                                    0x00, 0x14, 0xF5, 0x00, 0x1A, 0x00, 0x56, 0x07};
   assert(std::equal(std::begin(expected_read), std::end(expected_read), read.begin()));
 
-  DataFrame reply{};
-  reply.set_estia(true);
-  reply.set_estia_len(0x0E);
-  const uint8_t reply_bytes[] = {0x18, 0x0E, 0x00, 0x08, 0x00, 0x00, 0x40, 0x00, 0x14,
-                                 0x00, 0x1A, 0x2D, 0x41, 0x25, 0x00, 0x00, 0x00, 0x00};
-  std::copy(std::begin(reply_bytes), std::end(reply_bytes), reply.raw);
-  auto finish_reply = [&]() {
-    const uint16_t crc = reply.calculate_estia_crc();
-    reply.raw[16] = static_cast<uint8_t>(crc >> 8);
-    reply.raw[17] = static_cast<uint8_t>(crc & 0xFF);
-  };
-
+  auto reply = r32_dn_reply(0x1A, 0x2D, 0x41, 0x25);
   // A reply is accepted only after the request was transmitted and only when
   // source, destination and code all match.
-  finish_reply();
   unit.receive_data_frame(&reply);
   assert(!read_ok && unit.estia_r32_dn_pending_);  // Still queued, not sent.
   unit.estia_r32_dn_sent_ = true;
-  unit.estia_r32_dn_sent_ms_ = millis();
-  reply.raw[6] = 0x41;
-  finish_reply();
+  reply.raw[6] = 0x41;  // Wrong destination.
+  dn_set_crc(reply);
   assert(unit.receive_data_frame(&reply));
   assert(!read_ok && unit.estia_r32_dn_pending_);
   reply.raw[6] = 0x40;
-  reply.raw[3] = 0x07;
-  finish_reply();
+  reply.raw[3] = 0x07;  // Wrong source.
+  dn_set_crc(reply);
   assert(unit.receive_data_frame(&reply));
   assert(!read_ok && unit.estia_r32_dn_pending_);
-  reply.raw[3] = 0x08;
-  reply.raw[10] = 0x1B;
-  finish_reply();
+  reply = r32_dn_reply(0x1B, 0x2D, 0x41, 0x25);  // Wrong code.
   assert(unit.receive_data_frame(&reply));
   assert(!read_ok && unit.estia_r32_dn_pending_);
-  reply.raw[10] = 0x1A;
-  finish_reply();
+  reply = r32_dn_reply(0x1A, 0x2D, 0x41, 0x25);
   assert(unit.receive_data_frame(&reply));
   assert(read_ok && current == 0x2D && maximum == 0x41 && minimum == 0x25);
   assert(!unit.estia_r32_dn_pending_);
@@ -360,111 +415,419 @@ static void r32_dn_checks() {
   assert(std::equal(std::begin(expected_read41), std::end(expected_read41), read41.begin()));
   unit.estia_r32_dn_pending_ = false;
   unit.estia_r32_dn_request_.clear();
-
-  assert(unit.write_estia_r32_dn(0x1A, 0x2D));
-  auto write41 = unit.pop_command();
-  const uint8_t expected_write41[] = {0xA0, 0x00, 0x11, 0x0A, 0x00, 0x00, 0x41, 0x08,
-                                      0x00, 0x00, 0x15, 0x00, 0x1A, 0x2D, 0xF7, 0xA3};
-  assert(std::equal(std::begin(expected_write41), std::end(expected_write41), write41.begin()));
-  unit.estia_pending_cmd_.clear();
-  unit.estia_pending_ack_dtype_ = 0;
+  unit.estia_r32_dn_callback_ = {};
 
   unit.set_remote_address(0x40);
-  assert(!unit.write_estia_r32_dn(0x6BC, 0));
-  assert(!unit.write_estia_r32_dn(0x1000, 0));
+  // Writable codes and their numeric domains are checked before any bus frame.
+  assert(!unit.write_estia_r32_dn(0x14, 47));
+  assert(!unit.write_estia_r32_dn(0x1A, 36));
+  assert(!unit.write_estia_r32_dn(0x1A, 66));
+  assert(!unit.write_estia_r32_dn(0x09, 39));
+  assert(!unit.write_estia_r32_dn(0x20, 46));
+  assert(!unit.write_estia_r32_dn(0x21, 39));
+  assert(!unit.write_estia_r32_dn(0x22, 21));
+  assert(!unit.write_estia_r32_dn(0x22, -41));
+  assert(!unit.write_estia_r32_dn(0x25, 16));
+  assert(!unit.write_estia_r32_dn(0x27, 6));
+  assert(!unit.write_estia_r32_dn(0x27, -6));
+  assert(!unit.write_estia_r32_dn(0x1A, 45, 20, 65));  // Wider than the manual domain.
+  assert(!unit.write_estia_r32_dn(0x1A, 45, 37, 70));
+  assert(unit.write_estia_r32_dn(0x1A, 45));
+  assert(unit.write_estia_r32_dn(0x22, -40));
+  assert(unit.write_estia_r32_dn(0x27, -5));
+  assert(unit.write_estia_r32_dn(0x09, 40));
+  assert(!unit.write_estia_r32_dn(0x25, 0));  // Queue is full.
+  unit.cancel_estia_r32_dn_transaction_("test cleanup");
+  assert(unit.estia_r32_dn_write_queue_.empty());
+
   unit.set_read_only(true);
-  assert(!unit.write_estia_r32_dn(0x1A, 0));
+  assert(!unit.write_estia_r32_dn(0x1A, 45));
   assert(!unit.read_estia_r32_dn(0x1A, {}));
   unit.set_read_only(false);
 
+  // A read that never reached the wire still times out and releases its state.
+  bool unsent_timeout = false;
+  assert(unit.read_estia_r32_dn(0x21, [&](bool ok, uint8_t, uint8_t, uint8_t) {
+    unsent_timeout = !ok;
+  }));
+  assert(unit.raw_write_queue_.size() == 1 && !unit.estia_r32_dn_sent_);
+  unit.estia_r32_dn_queued_ms_ = millis() - ESTIA_DN_READ_TIMEOUT_MILLIS;
+  unit.update_estia_dn_();
+  assert(unsent_timeout && !unit.estia_r32_dn_pending_);
+  assert(unit.commands_empty());  // The expired request must never reach the wire.
+
   bool timed_out = false;
   assert(unit.read_estia_r32_dn(0x21, [&](bool ok, uint8_t, uint8_t, uint8_t) { timed_out = !ok; }));
-  auto timeout_read = unit.pop_command();
-  (void) timeout_read;
+  unit.pop_command();
   unit.estia_r32_dn_sent_ = true;
-  unit.estia_r32_dn_sent_ms_ = millis() - ESTIA_DN_READ_TIMEOUT_MILLIS;
+  unit.estia_r32_dn_queued_ms_ = millis() - ESTIA_DN_READ_TIMEOUT_MILLIS;
   unit.update_estia_dn_();
   assert(timed_out && !unit.estia_r32_dn_pending_);
 
-  // Signed values remain raw in the helper; callers decide how to interpret
-  // them (the number entity uses min_value < 0).
-  bool signed_ok = false;
-  uint8_t signed_value = 0;
-  assert(unit.read_estia_r32_dn(0xA1, [&](bool ok, uint8_t cur, uint8_t, uint8_t) {
-    signed_ok = ok;
-    signed_value = cur;
-  }));
-  auto signed_read = unit.pop_command();
-  (void) signed_read;
-  unit.estia_r32_dn_sent_ = true;
-  unit.estia_r32_dn_sent_ms_ = millis();
-  reply.raw[6] = 0x40;
-  reply.raw[9] = 0x00;
-  reply.raw[10] = 0xA1;
-  reply.raw[11] = 0xEC;
-  reply.raw[12] = 0xEC;
-  reply.raw[13] = 0xE2;
-  finish_reply();
-  assert(unit.receive_data_frame(&reply));
-  assert(signed_ok && signed_value == 0xEC);
-
-  // The write ACK uses dtype 00:15 and clears the pending command.
-  assert(unit.write_estia_r32_dn(0x1A, 0x2D));
-  auto ack_write = unit.pop_command();
-  (void) ack_write;
-  DataFrame ack{};
-  ack.set_estia(true);
-  ack.set_estia_len(0x09);
-  const uint8_t ack_bytes[] = {0x18, 0x09, 0x00, 0x08, 0x00, 0x00, 0x40,
-                               0x00, 0xA1, 0x00, 0x15, 0x00, 0x00};
-  std::copy(std::begin(ack_bytes), std::end(ack_bytes), ack.raw);
-  const uint16_t ack_crc = ack.calculate_estia_crc();
-  ack.raw[11] = static_cast<uint8_t>(ack_crc >> 8);
-  ack.raw[12] = static_cast<uint8_t>(ack_crc & 0xFF);
-  assert(unit.receive_data_frame(&ack));
-  assert(unit.estia_pending_cmd_.empty());
-
-  // A number entity uses the configured range and interprets a negative
-  // minimum as a signed DN value.
-  ToshibaAbEstiaDnNumber dn(&unit);
-  dn.set_dn_code(0x1A);
-  dn.traits.set_min_value(-20);
-  dn.traits.set_max_value(65);
-  dn.traits.set_step(1);
-  unit.set_remote_address(0x40);
-  unit.estia_pending_cmd_.clear();
-  dn.control(-5);
-  auto dn_write = unit.pop_command();
-  const uint8_t expected_dn_write[] = {0xA0, 0x00, 0x11, 0x0A, 0x00, 0x00, 0x40, 0x08,
-                                       0x00, 0x00, 0x15, 0x00, 0x1A, 0xFB, 0xC5, 0xA7};
-  assert(std::equal(std::begin(expected_dn_write), std::end(expected_dn_write), dn_write.begin()));
-  unit.estia_pending_cmd_.clear();
-  unit.estia_pending_ack_dtype_ = 0;
-
-  dn.request_read_();
-  auto dn_read = unit.pop_command();
-  (void) dn_read;
-  unit.estia_r32_dn_sent_ = true;
-  unit.estia_r32_dn_sent_ms_ = millis();
-  reply.raw[6] = 0x40;
-  reply.raw[9] = 0x00;
-  reply.raw[10] = 0x1A;
-  reply.raw[11] = 0xEC;
-  reply.raw[12] = 0x41;
-  reply.raw[13] = 0xE2;
-  finish_reply();
-  assert(unit.receive_data_frame(&reply));
-  assert(dn.state == -20.0f);
+  // A pending write refuses public reads until the transaction completes.
+  assert(unit.write_estia_r32_dn(0x1A, 45));
+  assert(!unit.read_estia_r32_dn(0x1B, {}));
+  unit.cancel_estia_r32_dn_transaction_("test cleanup");
 }
 
-static void r32_dn_action_checks() {
+static void r32_dn_write_checks() {
+  RecordingUart uart;
   TestEstia unit;
+  unit.set_uart_parent(&uart);
   unit.set_frame_format(FrameFormat::A0);
   unit.set_remote_address(0x40);
   unit.set_master_address(0x00);
+  unit.set_autonomous(false);
   unit.boot_millis_ = millis() - INITIAL_FRAME_SEND_BLOCK_MILLIS;
 
-  static uint16_t action_code = 0x1A;
+  EstiaR32DnWriteOutcome outcome{EstiaR32DnWriteResult::CANCELLED};
+  int completions = 0;
+  assert(unit.write_estia_r32_dn(0x1A, 45, [&](const EstiaR32DnWriteOutcome &value) {
+    outcome = value;
+    completions++;
+  }));
+  assert(unit.estia_r32_dn_write_queue_.size() == 1);
+  assert(uart.writes.empty());
+
+  dn_tick(unit);
+  assert(uart.writes.size() == 1);
+  const std::vector<uint8_t> expected_read = {0xA0, 0x00, 0x15, 0x0B, 0x00, 0x00, 0x40, 0x08, 0x00,
+                                              0x00, 0x14, 0xF5, 0x00, 0x1A, 0x00, 0x56, 0x07};
+  assert(uart.writes.back() == expected_read);
+  assert(unit.estia_r32_dn_write_stage_ == TestEstia::EstiaR32DnWriteStage::RANGE_READ);
+
+  // An ACK before the write has left the UART must not advance the transaction.
+  acknowledge(unit, 0x0015);
+  assert(unit.estia_r32_dn_write_stage_ == TestEstia::EstiaR32DnWriteStage::RANGE_READ);
+  assert(completions == 0);
+
+  receive_dn(unit, r32_dn_reply(0x1A, 0x2D, 0x41, 0x25));
+  assert(unit.estia_r32_dn_write_stage_ == TestEstia::EstiaR32DnWriteStage::AWAIT_TX);
+  acknowledge(unit, 0x0015);
+  assert(unit.estia_r32_dn_write_stage_ == TestEstia::EstiaR32DnWriteStage::AWAIT_TX);
+  assert(uart.writes.size() == 1 && completions == 0);
+
+  dn_tick(unit);
+  assert(uart.writes.size() == 2);
+  const std::vector<uint8_t> expected_write = {0xA0, 0x00, 0x11, 0x0A, 0x00, 0x00, 0x40, 0x08,
+                                               0x00, 0x00, 0x15, 0x00, 0x1A, 0x2D, 0x76, 0x1C};
+  assert(uart.writes.back() == expected_write);
+  assert(unit.estia_r32_dn_write_stage_ == TestEstia::EstiaR32DnWriteStage::AWAIT_ACK);
+
+  acknowledge(unit, 0x0015);
+  assert(unit.estia_r32_dn_write_stage_ == TestEstia::EstiaR32DnWriteStage::READBACK);
+  assert(uart.writes.size() == 2);
+  dn_tick(unit);
+  assert(uart.writes.size() == 3);
+  assert(uart.writes.back() == expected_read);
+  receive_dn(unit, r32_dn_reply(0x1A, 0x2D, 0x41, 0x25));
+  assert(completions == 1);
+  assert(outcome.result == EstiaR32DnWriteResult::OK);
+  assert(outcome.raw_value == 0x2D && outcome.has_raw_value);
+  assert(outcome.has_device_range && outcome.device_min == 37 && outcome.device_max == 65);
+  assert(unit.estia_r32_dn_write_stage_ == TestEstia::EstiaR32DnWriteStage::IDLE);
+  dn_tick(unit);
+  assert(uart.writes.size() == 3);  // No duplicate write after completion.
+
+  // A model-dependent device maximum (55) narrows the configured 37..65 range.
+  completions = 0;
+  assert(unit.write_estia_r32_dn(0x1A, 60, 37, 65, [&](const EstiaR32DnWriteOutcome &value) {
+    outcome = value;
+    completions++;
+  }));
+  dn_tick(unit);
+  receive_dn(unit, r32_dn_reply(0x1A, 0x2D, 0x37, 0x25));  // cur 45, max 55, min 37.
+  assert(completions == 1);
+  assert(outcome.result == EstiaR32DnWriteResult::RANGE);
+  assert(outcome.raw_value == 0x2D && outcome.has_raw_value);
+  assert(outcome.device_min == 37 && outcome.device_max == 55);
+  assert(dn_write_frames(uart) == 1);  // The rejected value never reached the bus.
+  assert(unit.estia_r32_dn_write_stage_ == TestEstia::EstiaR32DnWriteStage::IDLE);
+
+  // A stale readback reports the observed value and is never rewritten.
+  completions = 0;
+  assert(unit.write_estia_r32_dn(0x21, 60, [&](const EstiaR32DnWriteOutcome &value) {
+    outcome = value;
+    completions++;
+  }));
+  dn_tick(unit);
+  receive_dn(unit, r32_dn_reply(0x21, 0x34, 0x41, 0x28));  // cur 52, max 65, min 40.
+  dn_tick(unit);
+  acknowledge(unit, 0x0015);
+  dn_tick(unit);
+  receive_dn(unit, r32_dn_reply(0x21, 0x34, 0x41, 0x28));
+  assert(completions == 0);
+  dn_tick(unit);
+  unit.estia_r32_dn_queued_ms_ = millis() - ESTIA_DN_READ_TIMEOUT_MILLIS;
+  unit.update_estia_dn_();  // A retry timeout must not erase the observed mismatch.
+  assert(completions == 1);
+  assert(outcome.result == EstiaR32DnWriteResult::READBACK_MISMATCH);
+  assert(outcome.raw_value == 0x34 && outcome.has_raw_value);
+  assert(dn_write_frames(uart) == 2);  // Only the initial DN1A and this DN21 write.
+  assert(unit.estia_r32_dn_write_stage_ == TestEstia::EstiaR32DnWriteStage::IDLE);
+
+  // ACK timeout retries the write once, then fails without a queued duplicate.
+  completions = 0;
+  assert(unit.write_estia_r32_dn(0x25, 0, [&](const EstiaR32DnWriteOutcome &value) {
+    outcome = value;
+    completions++;
+  }));
+  dn_tick(unit);
+  receive_dn(unit, r32_dn_reply(0x25, 0x03, 0x0F, 0x00));
+  dn_tick(unit);
+  assert(unit.estia_r32_dn_write_stage_ == TestEstia::EstiaR32DnWriteStage::AWAIT_ACK);
+  const size_t writes_before_timeout = dn_write_frames(uart);
+  unit.estia_r32_dn_write_sent_ms_ = millis() - TestEstia::ESTIA_R32_DN_WRITE_ACK_TIMEOUT_MILLIS;
+  unit.update_estia_dn_();
+  assert(unit.estia_r32_dn_write_stage_ == TestEstia::EstiaR32DnWriteStage::AWAIT_TX);
+  dn_tick(unit);
+  assert(dn_write_frames(uart) == writes_before_timeout + 1);
+  unit.estia_r32_dn_write_sent_ms_ = millis() - TestEstia::ESTIA_R32_DN_WRITE_ACK_TIMEOUT_MILLIS;
+  unit.update_estia_dn_();
+  assert(completions == 1 && outcome.result == EstiaR32DnWriteResult::TIMEOUT);
+  assert(unit.estia_r32_dn_write_stage_ == TestEstia::EstiaR32DnWriteStage::IDLE);
+
+  // An ACK that arrives after the ACK timeout but before the retry is sent
+  // still belongs to the first transmission; read back without rewriting.
+  completions = 0;
+  assert(unit.write_estia_r32_dn(0x25, 0, [&](const EstiaR32DnWriteOutcome &value) {
+    outcome = value;
+    completions++;
+  }));
+  dn_tick(unit);
+  receive_dn(unit, r32_dn_reply(0x25, 0x03, 0x0F, 0x00));
+  dn_tick(unit);
+  const size_t writes_before_late_ack = dn_write_frames(uart);
+  unit.estia_r32_dn_write_sent_ms_ = millis() - TestEstia::ESTIA_R32_DN_WRITE_ACK_TIMEOUT_MILLIS;
+  unit.update_estia_dn_();
+  assert(unit.estia_r32_dn_write_stage_ == TestEstia::EstiaR32DnWriteStage::AWAIT_TX);
+  acknowledge(unit, 0x0015);
+  dn_tick(unit);
+  receive_dn(unit, r32_dn_reply(0x25, 0x00, 0x0F, 0x00));
+  assert(completions == 1 && outcome.result == EstiaR32DnWriteResult::OK);
+  assert(dn_write_frames(uart) == writes_before_late_ack);
+
+  // Signed DN27 fixtures use the manual's -5..5 range and two's complement.
+  completions = 0;
+  assert(unit.write_estia_r32_dn(0x27, -5, [&](const EstiaR32DnWriteOutcome &value) {
+    outcome = value;
+    completions++;
+  }));
+  dn_tick(unit);
+  receive_dn(unit, r32_dn_reply(0x27, 0x00, 0x05, 0xFB));
+  dn_tick(unit);
+  assert(uart.writes.back().size() == 16 && uart.writes.back()[13] == 0xFB);
+  acknowledge(unit, 0x0015);
+  dn_tick(unit);
+  receive_dn(unit, r32_dn_reply(0x27, 0xFB, 0x05, 0xFB));
+  assert(completions == 1 && outcome.result == EstiaR32DnWriteResult::OK);
+  assert(outcome.raw_value == 0xFB && outcome.device_min == -5 && outcome.device_max == 5);
+
+  // A signed number entity publishes the signed readback, not an unsigned byte.
+  ToshibaAbEstiaDnNumber signed_dn(&unit);
+  signed_dn.set_dn_code(0x27);
+  signed_dn.traits.set_min_value(-5);
+  signed_dn.traits.set_max_value(5);
+  signed_dn.traits.set_step(1);
+  signed_dn.control(-5);
+  dn_tick(unit);
+  receive_dn(unit, r32_dn_reply(0x27, 0x00, 0x05, 0xFB));
+  dn_tick(unit);
+  acknowledge(unit, 0x0015);
+  dn_tick(unit);
+  receive_dn(unit, r32_dn_reply(0x27, 0xFB, 0x05, 0xFB));
+  assert(signed_dn.state == -5.0f);
+
+  // The number entity publishes only the verified readback.
+  ToshibaAbEstiaDnNumber dn(&unit);
+  dn.set_dn_code(0x1A);
+  dn.traits.set_min_value(37);
+  dn.traits.set_max_value(65);
+  dn.traits.set_step(1);
+  dn.control(45);
+  assert(unit.estia_r32_dn_write_queue_.size() == 1);
+  dn_tick(unit);
+  receive_dn(unit, r32_dn_reply(0x1A, 0x2D, 0x41, 0x25));
+  dn_tick(unit);
+  acknowledge(unit, 0x0015);
+  dn_tick(unit);
+  receive_dn(unit, r32_dn_reply(0x1A, 0x2D, 0x41, 0x25));
+  assert(dn.state == 45.0f);
+  dn.control(60);
+  dn_tick(unit);
+  receive_dn(unit, r32_dn_reply(0x1A, 0x2D, 0x37, 0x25));
+  assert(dn.state == 45.0f);  // Device maximum 55 rejects 60 and republishes 45.
+  dn.control(NAN);
+  dn.control(45.5f);
+  assert(unit.estia_r32_dn_write_queue_.empty());
+
+  // An ordinary A0 command in flight defers the whole DN transaction.
+  RecordingUart ordinary_uart;
+  TestEstia ordinary;
+  ordinary.set_uart_parent(&ordinary_uart);
+  ordinary.set_frame_format(FrameFormat::A0);
+  ordinary.set_remote_address(0x40);
+  ordinary.set_master_address(0x00);
+  ordinary.set_autonomous(false);
+  ordinary.boot_millis_ = millis() - INITIAL_FRAME_SEND_BLOCK_MILLIS;
+  bool ordinary_done = false;
+  assert(ordinary.write_estia_r32_dn(0x1A, 45, [&](const EstiaR32DnWriteOutcome &) {
+    ordinary_done = true;
+  }));
+  ordinary.send_estia_setpoint(45, climate::CLIMATE_MODE_HEAT, 1);
+  assert(!ordinary.estia_pending_cmd_.empty());
+  dn_tick(ordinary);
+  assert(ordinary_uart.writes.size() == 1);
+  assert(ordinary.estia_r32_dn_write_stage_ == TestEstia::EstiaR32DnWriteStage::IDLE);
+  assert(ordinary.estia_r32_dn_write_queue_.size() == 1);
+  acknowledge(ordinary, 0x03C1);
+  dn_tick(ordinary);
+  assert(ordinary_uart.writes.size() == 2);
+  assert(ordinary.estia_r32_dn_write_stage_ == TestEstia::EstiaR32DnWriteStage::RANGE_READ);
+  assert(ordinary_uart.writes.back()[10] == 0x14 && !ordinary_done);
+  ordinary.cancel_estia_r32_dn_transaction_("test cleanup");
+
+  // A collision while a read is queued but unsent cancels it with a callback.
+  RecordingUart read_uart;
+  TestEstia read_unit;
+  read_unit.set_uart_parent(&read_uart);
+  read_unit.set_frame_format(FrameFormat::A0);
+  read_unit.set_remote_address(0x40);
+  read_unit.set_master_address(0x00);
+  read_unit.set_autonomous(false);
+  read_unit.boot_millis_ = millis() - INITIAL_FRAME_SEND_BLOCK_MILLIS;
+  bool read_called = false;
+  bool read_ok = true;
+  assert(read_unit.read_estia_r32_dn(0x1A, [&](bool ok, uint8_t, uint8_t, uint8_t) {
+    read_called = true;
+    read_ok = ok;
+    assert(read_unit.read_estia_r32_dn(0x21, {}));  // Resume from the new address.
+  }));
+  assert(read_unit.estia_r32_dn_pending_ && !read_unit.estia_r32_dn_sent_);
+  read_unit.remote_address_auto_ = true;
+  read_unit.handle_remote_address_collision_(0x40, "test collision");
+  assert(read_called && !read_ok && read_unit.estia_r32_dn_pending_);
+  assert(read_unit.remote_address_ == 0x41);
+  dn_tick(read_unit);
+  assert(read_uart.writes.size() == 1 && read_uart.writes.back()[6] == 0x41);
+  assert(read_uart.writes.back()[13] == 0x21);
+
+  // A collision during the range read cancels the write without sending it.
+  RecordingUart write_uart;
+  TestEstia write_unit;
+  write_unit.set_uart_parent(&write_uart);
+  write_unit.set_frame_format(FrameFormat::A0);
+  write_unit.set_remote_address(0x40);
+  write_unit.set_master_address(0x00);
+  write_unit.set_autonomous(false);
+  write_unit.boot_millis_ = millis() - INITIAL_FRAME_SEND_BLOCK_MILLIS;
+  completions = 0;
+  assert(write_unit.write_estia_r32_dn(0x1A, 45, [&](const EstiaR32DnWriteOutcome &value) {
+    outcome = value;
+    completions++;
+  }));
+  dn_tick(write_unit);
+  assert(write_unit.estia_r32_dn_write_stage_ == TestEstia::EstiaR32DnWriteStage::RANGE_READ);
+  int queued_completions = 0;
+  EstiaR32DnWriteOutcome queued_outcome{EstiaR32DnWriteResult::OK};
+  assert(write_unit.write_estia_r32_dn(0x21, 60, [&](const EstiaR32DnWriteOutcome &value) {
+    queued_outcome = value;
+    queued_completions++;
+  }));
+  write_unit.remote_address_auto_ = true;
+  write_unit.handle_remote_address_collision_(0x40, "test collision");
+  assert(completions == 1 && outcome.result == EstiaR32DnWriteResult::CANCELLED);
+  assert(queued_completions == 1 && queued_outcome.result == EstiaR32DnWriteResult::CANCELLED);
+  assert(write_unit.estia_r32_dn_write_stage_ == TestEstia::EstiaR32DnWriteStage::IDLE);
+  assert(dn_write_frames(write_uart) == 0);
+  dn_tick(write_unit);
+  assert(dn_write_frames(write_uart) == 0);  // Cancelled writes do not restart.
+}
+
+static void r32_dn_write_bus_timeout_checks() {
+  RecordingUart uart;
+  TestEstia unit;
+  unit.set_uart_parent(&uart);
+  unit.set_frame_format(FrameFormat::A0);
+  unit.set_remote_address(0x40);
+  unit.set_master_address(0x00);
+  unit.set_autonomous(false);
+  unit.boot_millis_ = millis() - INITIAL_FRAME_SEND_BLOCK_MILLIS;
+  int timeouts = 0;
+  const auto on_done = [&](const EstiaR32DnWriteOutcome &outcome) {
+    assert(outcome.result == EstiaR32DnWriteResult::TIMEOUT);
+    ++timeouts;
+  };
+
+  assert(unit.write_estia_r32_dn(0x1A, 45, on_done));
+  unit.estia_r32_dn_write_queue_.front().queued_ms =
+      millis() - TestEstia::ESTIA_R32_DN_WRITE_QUEUE_TIMEOUT_MILLIS;
+  dn_tick(unit);
+  assert(timeouts == 1 && uart.writes.empty());
+
+  assert(unit.write_estia_r32_dn(0x1A, 45, on_done));
+  dn_tick(unit);
+  receive_dn(unit, r32_dn_reply(0x1A, 0x2D, 0x41, 0x25));
+  assert(unit.estia_r32_dn_write_stage_ == TestEstia::EstiaR32DnWriteStage::AWAIT_TX);
+  unit.estia_r32_dn_write_ready_ms_ = millis() - ESTIA_DN_READ_TIMEOUT_MILLIS;
+  dn_tick(unit);
+  assert(timeouts == 2 && dn_write_frames(uart) == 0);
+  assert(unit.estia_r32_dn_write_stage_ == TestEstia::EstiaR32DnWriteStage::IDLE);
+
+  assert(unit.write_estia_r32_dn(0x1A, 45, [&](const EstiaR32DnWriteOutcome &outcome) {
+    on_done(outcome);
+    delay(2);  // A retry can be queued in a later millisecond than the expiry check.
+    assert(unit.write_estia_r32_dn(0x1A, 45, on_done));
+  }));
+  unit.estia_r32_dn_write_queue_.front().queued_ms =
+      millis() - TestEstia::ESTIA_R32_DN_WRITE_QUEUE_TIMEOUT_MILLIS;
+  unit.update_estia_dn_();
+  assert(timeouts == 3 && unit.estia_r32_dn_write_queue_.size() == 1);
+  dn_tick(unit);
+  assert(unit.estia_r32_dn_write_stage_ == TestEstia::EstiaR32DnWriteStage::RANGE_READ);
+}
+
+static void r32_dn_raw_request_isolation_checks() {
+  RecordingUart uart;
+  TestEstia unit;
+  unit.set_uart_parent(&uart);
+  unit.set_frame_format(FrameFormat::A0);
+  unit.set_remote_address(0x40);
+  unit.set_master_address(0x00);
+  unit.set_autonomous(false);
+  unit.boot_millis_ = millis() - INITIAL_FRAME_SEND_BLOCK_MILLIS;
+  const char *raw_write = "A0:00:11:0A:00:00:40:08:00:00:15:00:1A:2D:76:1C";
+
+  assert(unit.send_raw_frame_from_text(raw_write));
+  assert(!unit.read_estia_r32_dn(0x21, {}));
+  assert(unit.write_estia_r32_dn(0x21, 60));
+  dn_tick(unit);
+  assert(dn_write_frames(uart) == 1);  // Only the raw write.
+  acknowledge(unit, 0x0015);
+  dn_tick(unit);
+  assert(uart.writes.size() == 1);  // Managed operation waits out the raw reply.
+
+  unit.estia_r32_last_raw_dn_tx_ms_ = millis() - ESTIA_DN_READ_TIMEOUT_MILLIS;
+  dn_tick(unit);
+  receive_dn(unit, r32_dn_reply(0x21, 0x34, 0x41, 0x28));
+  dn_tick(unit);
+  assert(dn_write_frames(uart) == 2);
+  assert(unit.estia_r32_dn_write_stage_ == TestEstia::EstiaR32DnWriteStage::AWAIT_ACK);
+  assert(!unit.send_raw_frame_from_text(raw_write));
+  assert(unit.commands_empty());
+}
+
+static void r32_dn_action_checks() {
+  RecordingUart uart;
+  TestEstia unit;
+  unit.set_uart_parent(&uart);
+  unit.set_frame_format(FrameFormat::A0);
+  unit.set_remote_address(0x40);
+  unit.set_master_address(0x00);
+  unit.set_autonomous(false);
+  unit.boot_millis_ = millis() - INITIAL_FRAME_SEND_BLOCK_MILLIS;
+
+  static int action_code = 0x1A;
   static int action_value = 45;
 
   text_sensor::TextSensor result;
@@ -472,56 +835,93 @@ static void r32_dn_action_checks() {
   read_action.set_code([]() { return action_code; });
   read_action.set_result_text_sensor(&result);
   read_action.play();
-  auto read = unit.pop_command();
-  assert(read.size() == 17 && read[2] == 0x15 && read[10] == 0x14 && read[13] == 0x1A);
-
-  unit.estia_r32_dn_sent_ = true;
-  unit.estia_r32_dn_sent_ms_ = millis();
-  DataFrame reply{};
-  reply.set_estia(true);
-  reply.set_estia_len(0x0E);
-  const uint8_t reply_bytes[] = {0x18, 0x0E, 0x00, 0x08, 0x00, 0x00, 0x40, 0x00, 0x14,
-                                 0x00, 0x1A, 0x2D, 0x41, 0x25, 0x00, 0x00, 0x00, 0x00};
-  std::copy(std::begin(reply_bytes), std::end(reply_bytes), reply.raw);
-  const uint16_t crc = reply.calculate_estia_crc();
-  reply.raw[16] = static_cast<uint8_t>(crc >> 8);
-  reply.raw[17] = static_cast<uint8_t>(crc & 0xFF);
-  assert(unit.receive_data_frame(&reply));
+  dn_tick(unit);
+  assert(uart.writes.size() == 1);
+  assert(uart.writes.back().size() == 17 && uart.writes.back()[10] == 0x14);
+  receive_dn(unit, r32_dn_reply(0x1A, 0x2D, 0x41, 0x25));
   assert(result.state == "DN01A = 45 (raw 45, max 65, min 37)");
 
   ToshibaAbWriteDnAction<> write_action(&unit);
   write_action.set_code([]() { return action_code; });
   write_action.set_value([]() { return action_value; });
   write_action.set_result_text_sensor(&result);
-  unit.estia_pending_cmd_.clear();
   write_action.play();
-  auto write = unit.pop_command();
-  const uint8_t expected_write[] = {0xA0, 0x00, 0x11, 0x0A, 0x00, 0x00, 0x40, 0x08,
-                                     0x00, 0x00, 0x15, 0x00, 0x1A, 0x2D, 0x76, 0x1C};
-  assert(std::equal(std::begin(expected_write), std::end(expected_write), write.begin()));
-  assert(result.state == "DN01A=45 write sent");
-  unit.estia_pending_cmd_.clear();
+  assert(result.state == "DN01A=45 write queued");
+  dn_tick(unit);
+  receive_dn(unit, r32_dn_reply(0x1A, 0x2D, 0x41, 0x25));
+  dn_tick(unit);
+  acknowledge(unit, 0x0015);
+  dn_tick(unit);
+  receive_dn(unit, r32_dn_reply(0x1A, 0x2D, 0x41, 0x25));
+  assert(result.state == "DN01A=45 write verified (readback 45)");
 
   action_code = 0x6BC;
   write_action.play();
-  assert(unit.raw_write_queue_.empty());
   assert(result.state == "DN6BC=45 write rejected");
+  action_code = 0x14;
+  write_action.play();
+  assert(result.state == "DN014=45 write rejected");
 
-  action_code = 0x1A;
+  // Decimal 20 is DN 0x14, never DN 0x20. This was observed on hardware.
+  action_code = 20;
+  read_action.play();
+  dn_tick(unit);
+  assert(uart.writes.back().size() == 17);
+  assert(uart.writes.back()[12] == 0x00 && uart.writes.back()[13] == 0x14);
+  receive_dn(unit, r32_dn_reply(0x14, 0x2F, 0x50, 0x28));
+  assert(result.state == "DN014 = 47 (raw 47, max 80, min 40)");
+  write_action.play();
+  assert(result.state == "DN014=45 write rejected");
+
+  // Non-writable diagnostic codes keep the signed manual interpretation.
+  action_code = 0xA1;
+  read_action.play();
+  dn_tick(unit);
+  receive_dn(unit, r32_dn_reply(0xA1, 0xEC, 0xEC, 0xE2));
+  assert(result.state == "DN0A1 = -20 (raw 236, max -20, min -30)");
+
+  // Signed DN27 uses the manual's -5..5 range and two's complement.
+  action_code = 0x27;
   action_value = -5;
   write_action.play();
-  auto signed_write = unit.pop_command();
-  const uint8_t expected_signed_write[] = {0xA0, 0x00, 0x11, 0x0A, 0x00, 0x00, 0x40, 0x08,
-                                           0x00, 0x00, 0x15, 0x00, 0x1A, 0xFB, 0xC5, 0xA7};
-  assert(std::equal(std::begin(expected_signed_write), std::end(expected_signed_write),
-                    signed_write.begin()));
-  assert(result.state == "DN01A=-5 write sent");
-  unit.estia_pending_cmd_.clear();
+  assert(result.state == "DN027=-5 write queued");
+  dn_tick(unit);
+  receive_dn(unit, r32_dn_reply(0x27, 0x00, 0x05, 0xFB));
+  dn_tick(unit);
+  assert(uart.writes.back().size() == 16 && uart.writes.back()[13] == 0xFB);
+  acknowledge(unit, 0x0015);
+  dn_tick(unit);
+  receive_dn(unit, r32_dn_reply(0x27, 0xFB, 0x05, 0xFB));
+  assert(result.state == "DN027=-5 write verified (readback -5)");
 
+  action_code = 0x22;
+  action_value = 20;
+  write_action.play();
+  dn_tick(unit);
+  receive_dn(unit, r32_dn_reply(0x22, 0x14, 0x14, 0xD8));
+  dn_tick(unit);
+  acknowledge(unit, 0x0015);
+  dn_tick(unit);
+  receive_dn(unit, r32_dn_reply(0x22, 0x14, 0x14, 0xD8));
+  assert(result.state == "DN022=20 write verified (readback 20)");
+
+  const size_t before_invalid = uart.writes.size();
+  action_code = 0x1A;
   action_value = 256;
   write_action.play();
-  assert(unit.raw_write_queue_.empty());
   assert(result.state == "DN01A value 256 out of range");
+  action_code = 65556;
+  action_value = 45;
+  write_action.play();
+  assert(result.state == "DN code 65556 out of range");
+  action_code = -1;
+  write_action.play();
+  assert(result.state == "DN code -1 out of range");
+  action_code = 0x1A;
+  action_value = 36;
+  write_action.play();
+  assert(result.state == "DN01A=36 write rejected");
+  assert(uart.writes.size() == before_invalid);
 }
 
 static DataFrame tu2c_remote_frame(uint8_t source) {
@@ -1239,31 +1639,6 @@ static void regular_temperature_checks() {
     assert(other.write_queue_.empty());
   }
 }
-
-struct RecordingUart : uart::UARTComponent {
-  size_t transmitted{0};
-  std::vector<std::vector<uint8_t>> writes;
-  std::vector<uint8_t> rx;
-  size_t rx_offset{0};
-  void write_array(const uint8_t *data, size_t len) override {
-    transmitted += len;
-    writes.emplace_back(data, data + len);
-  }
-  bool peek_byte(uint8_t *data) override {
-    if (!available()) return false;
-    *data = rx[rx_offset];
-    return true;
-  }
-  bool read_array(uint8_t *data, size_t len) override {
-    if (len > available()) return false;
-    std::copy_n(rx.begin() + rx_offset, len, data);
-    rx_offset += len;
-    return true;
-  }
-  size_t available() override { return rx.size() - rx_offset; }
-  uart::UARTFlushResult flush() override { return uart::UARTFlushResult::UART_FLUSH_RESULT_SUCCESS; }
-  void check_logger_conflict() override {}
-};
 
 static DataFrame first_gen_status(uint8_t enables, bool automatic, uint8_t activity = 0) {
   DataFrame status{};
@@ -2605,6 +2980,9 @@ int main() {
   first_gen_signed_sensor_checks();
   dn_checks();
   r32_dn_checks();
+  r32_dn_write_checks();
+  r32_dn_write_bus_timeout_checks();
+  r32_dn_raw_request_isolation_checks();
   r32_dn_action_checks();
   new (&App) Application();
   first_gen_dhw_demand_checks();

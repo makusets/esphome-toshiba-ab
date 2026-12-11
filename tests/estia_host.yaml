@@ -58,7 +58,7 @@ number:
     toshiba_ab_id: toshiba_estia
     name: Estia DN1A
     dn: 0x1A
-    min_value: 20
+    min_value: 37
     max_value: 65
     step: 1
 
