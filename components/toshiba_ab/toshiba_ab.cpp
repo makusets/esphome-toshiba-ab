@@ -4820,6 +4820,7 @@ void ToshibaAbClimate::finish_estia_service_query_(const char *status, bool succ
 }
 
 void ToshibaAbClimate::cancel_estia_service_query_(const char *status) {
+  const bool was_cancelling = this->estia_service_cancelling_;
   this->estia_service_cancelling_ = true;
   this->finish_estia_service_query_(status);
   if (this->estia_dn_pending_) {
@@ -4841,7 +4842,7 @@ void ToshibaAbClimate::cancel_estia_service_query_(const char *status) {
     this->estia_dn_callback_ = {};
     if (callback) callback(false, 0);
   }
-  this->estia_service_cancelling_ = false;
+  this->estia_service_cancelling_ = was_cancelling;
 }
 
 void ToshibaAbClimate::check_estia_service_query_timeout_() {

@@ -2488,7 +2488,11 @@ static void first_gen_service_query_checks() {
   unit.send_manual_fc_query(0x1A);
   assert(status.state == "busy" && !unit.estia_service_query_.active);
   bool cancelled = false;
-  unit.estia_dn_callback_ = [&](bool ok, uint8_t) { cancelled = !ok; };
+  unit.estia_dn_callback_ = [&](bool ok, uint8_t) {
+    cancelled = !ok;
+    unit.set_remote_address(0x61);  // Nested cancellation must retain the gate.
+    assert(!unit.read_estia_first_gen_dn(0x27, {}));
+  };
   unit.set_master_address(0x71);
   assert(cancelled && !unit.estia_dn_pending_ && unit.write_queue_.empty());
   unit.set_master_address(0x70);
