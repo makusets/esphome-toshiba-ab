@@ -1401,6 +1401,7 @@ class ToshibaAbClimate : public Component, public uart::UARTDevice, public clima
   void finish_estia_service_query_(const char *status, bool success = false, uint16_t raw = 0);
   void cancel_estia_service_query_(const char *status);
   void publish_manual_query_pending_(uint8_t code, bool function_code);
+  void publish_manual_query_status_(const char *status);
   void publish_polled_sensor_value_(uint8_t id, uint16_t raw, bool signed_value = false);
   bool always_report_temperature_{false};
   float intake_air_temperature_{NAN};

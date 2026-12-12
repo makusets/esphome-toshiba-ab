@@ -4667,6 +4667,8 @@ bool ToshibaAbClimate::estia_service_quarantined_() const {
 }
 
 void ToshibaAbClimate::publish_manual_query_pending_(uint8_t code, bool function_code) {
+  const bool was_publishing = this->estia_service_publishing_;
+  this->estia_service_publishing_ = true;
   char text[8];
   std::snprintf(text, sizeof(text), "0x%02X", code);
   if (this->manual_query_code_) this->manual_query_code_->publish_state(text);
@@ -4675,6 +4677,14 @@ void ToshibaAbClimate::publish_manual_query_pending_(uint8_t code, bool function
   if (this->manual_query_value_) this->manual_query_value_->publish_state(NAN);
   if (this->manual_query_returned_code_) this->manual_query_returned_code_->publish_state("");
   if (this->manual_query_raw_) this->manual_query_raw_->publish_state("");
+  this->estia_service_publishing_ = was_publishing;
+}
+
+void ToshibaAbClimate::publish_manual_query_status_(const char *status) {
+  const bool was_publishing = this->estia_service_publishing_;
+  this->estia_service_publishing_ = true;
+  if (this->manual_query_status_) this->manual_query_status_->publish_state(status);
+  this->estia_service_publishing_ = was_publishing;
 }
 
 bool ToshibaAbClimate::queue_estia_service_query_(uint8_t code, bool function_code, bool manual) {
@@ -4696,7 +4706,7 @@ bool ToshibaAbClimate::queue_estia_service_query_(uint8_t code, bool function_co
     // A second manual call must not destroy the result of the active one.
     if (manual && !(this->estia_service_query_.active && this->estia_service_query_.manual)) {
       this->publish_manual_query_pending_(code, function_code);
-      if (this->manual_query_status_) this->manual_query_status_->publish_state(rejected);
+      this->publish_manual_query_status_(rejected);
     }
     return false;
   }
@@ -4717,7 +4727,7 @@ bool ToshibaAbClimate::queue_estia_service_query_(uint8_t code, bool function_co
     query = {};
     if (manual) {
       this->publish_manual_query_pending_(code, function_code);
-      if (this->manual_query_status_) this->manual_query_status_->publish_state("invalid_code");
+      this->publish_manual_query_status_("invalid_code");
     }
     return false;
   }
@@ -4732,7 +4742,7 @@ bool ToshibaAbClimate::queue_estia_service_query_(uint8_t code, bool function_co
     this->publish_manual_query_pending_(code, function_code);
     // Publishing an entity can synchronously run an automation which cancels
     // this request (for example by enabling read-only). Preserve that result.
-    if (query.active && this->manual_query_status_) this->manual_query_status_->publish_state("queued");
+    if (query.active) this->publish_manual_query_status_("queued");
   }
   return query.active;
 }
@@ -4755,8 +4765,7 @@ void ToshibaAbClimate::mark_estia_service_query_sent_(const DataFrame &frame) {
   if (!this->matches_estia_service_query_(frame) || this->estia_service_query_.transmitted) return;
   this->estia_service_query_.transmitted = true;
   this->estia_service_query_.sent_ms = millis();
-  if (this->estia_service_query_.manual && this->manual_query_status_)
-    this->manual_query_status_->publish_state("waiting_response");
+  if (this->estia_service_query_.manual) this->publish_manual_query_status_("waiting_response");
 }
 
 bool ToshibaAbClimate::estia_service_response_live_() const {
@@ -4789,6 +4798,7 @@ void ToshibaAbClimate::finish_estia_service_query_(const char *status, bool succ
     this->estia_service_quarantine_started_ms_ = millis();
   }
   this->estia_service_query_ = {};
+  const bool was_publishing = this->estia_service_publishing_;
   this->estia_service_publishing_ = true;
   if (query.manual) {
     if (success) {
@@ -4806,7 +4816,7 @@ void ToshibaAbClimate::finish_estia_service_query_(const char *status, bool succ
   }
   if (!success) ESP_LOGW(TAG, "Service read %s 0x%02X (0x%02X -> 0x%02X) ended: %s",
                         query.function_code ? "FC" : "SM", query.code, query.source, query.destination, status);
-  this->estia_service_publishing_ = false;
+  this->estia_service_publishing_ = was_publishing;
 }
 
 void ToshibaAbClimate::cancel_estia_service_query_(const char *status) {

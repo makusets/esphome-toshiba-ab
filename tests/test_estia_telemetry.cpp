@@ -2534,6 +2534,13 @@ static void first_gen_service_query_checks() {
   unit.send_manual_sensor_query(0x61);
   assert(status.state == "blocked_read_only" && !unit.estia_service_query_.active);
   assert(unit.write_queue_.empty());
+  unsigned rejected_callbacks = 0;
+  status.add_on_state_callback([&](const std::string &) {
+    ++rejected_callbacks;
+    unit.send_manual_sensor_query(0x61);
+  });
+  unit.send_manual_sensor_query(0x61);
+  assert(rejected_callbacks == 1 && status.state == "blocked_read_only");
   // A fresh object has no query or restored sample to accept unsolicited data.
   TestEstia restarted;
   restarted.set_frame_format(FrameFormat::ESTIA);
