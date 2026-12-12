@@ -4802,7 +4802,8 @@ void ToshibaAbClimate::finish_estia_service_query_(const char *status, bool succ
     }
     if (this->manual_query_status_) this->manual_query_status_->publish_state(status);
   }
-  if (!success) ESP_LOGW(TAG, "Service read 0x%02X ended: %s", query.code, status);
+  if (!success) ESP_LOGW(TAG, "Service read %s 0x%02X (0x%02X -> 0x%02X) ended: %s",
+                        query.function_code ? "FC" : "SM", query.code, query.source, query.destination, status);
   this->estia_service_publishing_ = false;
 }
 

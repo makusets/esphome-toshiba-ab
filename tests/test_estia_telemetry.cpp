@@ -2491,6 +2491,42 @@ static void first_gen_service_query_checks() {
   unit.estia_dn_callback_ = [&](bool ok, uint8_t) { cancelled = !ok; };
   unit.set_master_address(0x71);
   assert(cancelled && !unit.estia_dn_pending_ && unit.write_queue_.empty());
+  unit.set_master_address(0x70);
+  unit.receive_data_frame(&ping);
+  // Missing discovery and startup silence reject reads without queuing traffic.
+  unit.master_address_confirmed_ = false;
+  unit.send_manual_sensor_query(0x61);
+  assert(status.state == "master_unconfirmed" && unit.write_queue_.empty());
+  unit.receive_data_frame(&ping);
+  unit.boot_millis_ = millis();
+  unit.send_manual_sensor_query(0x61);
+  assert(status.state == "blocked_startup" && unit.write_queue_.empty());
+  unit.boot_millis_ = millis() - INITIAL_FRAME_SEND_BLOCK_MILLIS;
+  unit.send_manual_fc_query(0);
+  assert(status.state == "invalid_code" && unit.write_queue_.empty());
+  // Opaque reads must not create replies that a managed read could consume.
+  assert(!unit.send_raw_frame_from_text("F0:F0:0C:61:70:E0:41:5C:70:61:2B:A0"));
+  DataFrame opaque{};
+  opaque.set_tu2c(true);
+  std::copy(expected_sm.begin() + 2, expected_sm.end() - 1, opaque.raw);
+  unit.send_command(opaque);
+  assert(unit.write_queue_.empty() && unit.raw_write_queue_.empty());
+  // Loss and recovery of the AB master cancel an active read; an API
+  // connection is not part of this bus-session state machine.
+  unit.send_manual_sensor_query(0x61); quiet(); unit.loop();
+  assert(unit.estia_service_query_.transmitted);
+  unit.last_master_alive_millis_ = millis() - LAST_ALIVE_TIMEOUT_MILLIS - 1;
+  quiet(); unit.loop();
+  assert(status.state == "disconnected" && !unit.estia_service_query_.active);
+  unit.receive_data_frame(&sample);
+  assert(status.state == "disconnected");
+  unit.estia_first_gen_fault_refresh_pending_ = false;
+  unit.receive_data_frame(&ping); drain();
+  unit.send_manual_sensor_query(0x61); quiet(); unit.loop();
+  unit.set_read_only(true);
+  unit.receive_data_frame(&sample);
+  assert(status.state == "blocked_read_only" && !unit.estia_service_query_.active);
+  unit.set_read_only(false);
   // A fresh object has no query or restored sample to accept unsolicited data.
   TestEstia restarted;
   restarted.set_frame_format(FrameFormat::ESTIA);
