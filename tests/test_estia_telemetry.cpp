@@ -2527,6 +2527,13 @@ static void first_gen_service_query_checks() {
   unit.receive_data_frame(&sample);
   assert(status.state == "blocked_read_only" && !unit.estia_service_query_.active);
   unit.set_read_only(false);
+  // Entity publication can synchronously run ESPHome automations. Cancellation
+  // from that callback must not be overwritten by a misleading queued status.
+  drain();
+  code.add_on_state_callback([&](const std::string &) { unit.set_read_only(true); });
+  unit.send_manual_sensor_query(0x61);
+  assert(status.state == "blocked_read_only" && !unit.estia_service_query_.active);
+  assert(unit.write_queue_.empty());
   // A fresh object has no query or restored sample to accept unsolicited data.
   TestEstia restarted;
   restarted.set_frame_format(FrameFormat::ESTIA);

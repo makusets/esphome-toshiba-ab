@@ -4730,9 +4730,11 @@ bool ToshibaAbClimate::queue_estia_service_query_(uint8_t code, bool function_co
   }
   if (manual) {
     this->publish_manual_query_pending_(code, function_code);
-    if (this->manual_query_status_) this->manual_query_status_->publish_state("queued");
+    // Publishing an entity can synchronously run an automation which cancels
+    // this request (for example by enabling read-only). Preserve that result.
+    if (query.active && this->manual_query_status_) this->manual_query_status_->publish_state("queued");
   }
-  return true;
+  return query.active;
 }
 
 void ToshibaAbClimate::send_manual_sensor_query(uint8_t code) {
@@ -4811,6 +4813,8 @@ void ToshibaAbClimate::cancel_estia_service_query_(const char *status) {
   this->estia_service_cancelling_ = true;
   this->finish_estia_service_query_(status);
   if (this->estia_dn_pending_) {
+    ESP_LOGW(TAG, "DN read 0x%02X (0x%02X -> 0x%02X) cancelled: %s",
+             this->estia_dn_code_, this->estia_dn_source_, this->estia_dn_dest_, status);
     std::queue<DataFrame> retained;
     while (!this->write_queue_.empty()) {
       const auto frame = this->write_queue_.front();
