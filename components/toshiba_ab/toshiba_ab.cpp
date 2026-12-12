@@ -210,6 +210,7 @@ void ToshibaAbClimate::confirm_frame_format_(FrameFormat format, const char *rea
   if (!this->should_auto_detect_frame_format_()) {
     return;
   }
+  this->cancel_estia_service_query_("session_changed");
   this->data_reader.set_frame_format(format);
   this->frame_format_confirmed_ = true;
   this->apply_default_master_address_for_frame_format_();
@@ -845,6 +846,7 @@ void ToshibaAbClimate::handle_remote_address_collision_(uint8_t address, const c
     next++;
   }
   // Nothing queued under a collided address may be sent after listening ends.
+  this->cancel_estia_service_query_("session_changed");
   this->write_queue_ = {};
   this->last_unconfirmed_command_.reset();
   if (a0) {
@@ -1049,7 +1051,10 @@ void ToshibaAbClimate::add_polled_sensor(uint8_t id, float scale, uint32_t inter
 bool ToshibaAbClimate::enqueue_sensor_query_(uint8_t id) {
   if (this->read_only_) return false;
 
-  if (this->sensor_query_outstanding_ && this->last_sensor_query_id_ == id) return false;
+  if (this->is_estia_first_gen() && this->estia_service_query_.active &&
+      !this->estia_service_query_.function_code && this->estia_service_query_.code == id) return false;
+
+  if (!this->is_estia_first_gen() && this->sensor_query_outstanding_ && this->last_sensor_query_id_ == id) return false;
   if (this->pending_count_ >= MAX_PENDING_SENSOR_QUERIES) {
     ESP_LOGW(TAG, "Sensor query queue full; dropping query for 0x%02X", id);
     return false;
@@ -1085,10 +1090,7 @@ void ToshibaAbClimate::send_sensor_query(uint8_t sensor_id) {
     return;
   }
   if (this->data_reader.frame_format() == FrameFormat::ESTIA) {
-    this->last_sensor_query_id_ = sensor_id;
-    this->sensor_query_outstanding_ = true;
-    this->last_sensor_query_ms_ = millis();
-    this->send_estia_first_gen_request_data(sensor_id);
+    this->queue_estia_service_query_(sensor_id, false, false);
     return;
   }
 
@@ -1145,10 +1147,12 @@ void ToshibaAbClimate::send_sensor_query(uint8_t sensor_id) {
 
 
 void ToshibaAbClimate::drain_sensor_query_queue_() {
+  if (this->is_estia_first_gen() &&
+      (this->estia_service_query_.active || this->estia_dn_pending_ || this->estia_service_quarantined_())) return;
   // sensor_query_outstanding_ is cleared by process_sensor_value_() on a
   // matching reply, or by the sensor-query timeout watchdog if a reply never
   // arrives — so a stuck query never deadlocks the queue.
-  if (this->sensor_query_outstanding_) return;
+  if (!this->is_estia_first_gen() && this->sensor_query_outstanding_) return;
   if (this->pending_count_ == 0) return;
   if (this->write_queue_.size() >= WRITE_QUEUE_THROTTLE) return;
 
@@ -1823,6 +1827,10 @@ void ToshibaAbClimate::setup() {
     });
   }
   this->set_interval(1000, [this]() {
+  if (this->is_estia_first_gen()) {
+    this->check_estia_service_query_timeout_();
+    return;
+  }
 //checks if sensor query is still outstanding every second, if there hasn't been a reply after sensor_query_timeout_ms,
 // it clears the outstanding flag so that the next sensor query can be sent
   if (this->sensor_query_outstanding_) {
@@ -3153,6 +3161,7 @@ void ToshibaAbClimate::write_bus_frame_(const uint8_t *bytes, size_t size) {
 }
 
 void ToshibaAbClimate::loop() {
+  this->check_estia_service_query_timeout_();
   this->update_estia_dn_();
   if (millis() - this->last_diagnostics_publish_ms_ >= 30000) this->publish_reader_diagnostics_();
 
@@ -3298,6 +3307,7 @@ void ToshibaAbClimate::loop() {
           tu2c_frame[2 + raw_size] = 0xA0;
           log_tx_bytes(tu2c_frame, raw_size + 3);
           this->write_bus_frame_(tu2c_frame, raw_size + 3);
+          this->mark_estia_service_query_sent_(frame);
         } else {
           ESP_LOGW(TAG, "TU2C frame too large to send (size=%u)", static_cast<unsigned>(raw_size));
         }
@@ -3475,6 +3485,7 @@ void ToshibaAbClimate::loop() {
   if ((last_master_alive_millis_ > 0 || (this->is_estia_first_gen() && this->estia_first_gen_master_online_)) &&
       (millis() - last_master_alive_millis_) > LAST_ALIVE_TIMEOUT_MILLIS) {
     if (this->is_estia_first_gen() && this->estia_first_gen_master_online_) {
+      this->cancel_estia_service_query_("disconnected");
       this->estia_first_gen_master_online_ = false;
       this->estia_first_gen_fault_refresh_pending_ = true;
     }
@@ -3890,6 +3901,8 @@ void ToshibaAbClimate::set_read_only(bool en) {
   this->read_only_ = en;
   if (!en) return;
 
+  this->cancel_estia_service_query_("blocked_read_only");
+
   this->write_queue_ = {};
   this->raw_write_queue_ = {};
   this->pending_head_ = 0;
@@ -3949,6 +3962,15 @@ void ToshibaAbClimate::send_estia_a0_ping_() {
 bool ToshibaAbClimate::enqueue_raw_frame_(const std::vector<uint8_t> &raw_frame) {
   if (!this->remote_address_available_ && this->is_a0_controller_frame_(raw_frame)) return false;
   if (this->read_only_) return false;
+  // An opaque read from our identity cannot be distinguished from a managed
+  // response later. Keep these reads inside the attributed query/DN APIs.
+  if (this->is_estia_first_gen() && raw_frame.size() >= 10 &&
+      raw_frame[0] == 0xF0 && raw_frame[1] == 0xF0 && raw_frame[3] == this->remote_address_ &&
+      raw_frame[5] == 0xE0 && raw_frame[6] == 0x41 &&
+      (raw_frame[7] == 0x5C || raw_frame[7] == 0x1A)) {
+    ESP_LOGW(TAG, "Use managed SM/FC or DN reads instead of an unattributed raw service read");
+    return false;
+  }
 
   std::queue<std::vector<uint8_t>> queued = this->raw_write_queue_;
   while (!queued.empty()) {
@@ -3970,6 +3992,12 @@ void ToshibaAbClimate::send_command(const struct DataFrame command) {
     return;
   }
   const FrameFormat format = this->data_reader.frame_format();
+  if (format == FrameFormat::ESTIA && command.is_tu2c() && command.size() >= 9 &&
+      command.raw[1] == this->remote_address_ && command.raw[3] == 0xE0 && command.raw[4] == 0x41 &&
+      (command.raw[5] == 0x5C || command.raw[5] == 0x1A)) {
+    ESP_LOGW(TAG, "Use managed SM/FC or DN reads instead of an unattributed service command");
+    return;
+  }
   if ((format == FrameFormat::NORMAL || format == FrameFormat::HM || format == FrameFormat::TU2C ||
        format == FrameFormat::ESTIA) &&
       (this->is_initial_frame_send_block_active_(millis()) || !this->remote_address_available_)) {
@@ -4630,9 +4658,189 @@ void ToshibaAbClimate::send_estia_first_gen_zone1_setpoint(float target_temp, cl
 }
 
 void ToshibaAbClimate::send_estia_first_gen_request_data(uint8_t request_code) {
-  if (this->read_only_) return;
-  const uint8_t payload[] = {0xE0, 0x41, 0x5C, 0x70, request_code};
-  this->send_command(make_estia_first_gen_frame(this->remote_address_, this->master_address_, payload, sizeof(payload)));
+  this->send_sensor_query(request_code);
+}
+
+bool ToshibaAbClimate::estia_service_quarantined_() const {
+  return this->estia_service_quarantine_ &&
+         millis() - this->estia_service_quarantine_started_ms_ <= this->sensor_query_timeout_ms_;
+}
+
+void ToshibaAbClimate::publish_manual_query_pending_(uint8_t code, bool function_code) {
+  char text[8];
+  std::snprintf(text, sizeof(text), "0x%02X", code);
+  if (this->manual_query_code_) this->manual_query_code_->publish_state(text);
+  if (this->manual_query_type_)
+    this->manual_query_type_->publish_state(function_code ? "function_code" : "service_monitor");
+  if (this->manual_query_value_) this->manual_query_value_->publish_state(NAN);
+  if (this->manual_query_returned_code_) this->manual_query_returned_code_->publish_state("");
+  if (this->manual_query_raw_) this->manual_query_raw_->publish_state("");
+}
+
+bool ToshibaAbClimate::queue_estia_service_query_(uint8_t code, bool function_code, bool manual) {
+  if (this->estia_service_publishing_) {
+    ESP_LOGW(TAG, "Service read rejected while publishing the previous result");
+    return false;
+  }
+  const char *rejected = nullptr;
+  if (!this->is_estia_first_gen()) rejected = "unsupported_frame_format";
+  else if (this->estia_service_cancelling_) rejected = "session_changed";
+  else if (this->read_only_) rejected = "blocked_read_only";
+  else if (!this->remote_address_available_) rejected = "address_unavailable";
+  else if (!this->master_address_confirmed_) rejected = "master_unconfirmed";
+  else if (this->is_initial_frame_send_block_active_(millis())) rejected = "blocked_startup";
+  else if (this->estia_service_query_.active || this->estia_dn_pending_) rejected = "busy";
+  else if (this->estia_service_quarantined_()) rejected = "quarantine";
+  if (rejected) {
+    ESP_LOGW(TAG, "Service read 0x%02X rejected: %s", code, rejected);
+    // A second manual call must not destroy the result of the active one.
+    if (manual && !(this->estia_service_query_.active && this->estia_service_query_.manual)) {
+      this->publish_manual_query_pending_(code, function_code);
+      if (this->manual_query_status_) this->manual_query_status_->publish_state(rejected);
+    }
+    return false;
+  }
+  auto &query = this->estia_service_query_;
+  query = {};
+  query.active = true;
+  query.manual = manual;
+  query.function_code = function_code;
+  query.code = code;
+  query.source = this->remote_address_;
+  query.destination = this->master_address_;
+  query.queued_ms = millis();
+  // Captured wall-controller FC navigation requests N-1 and returns code N.
+  // This is distinct from the existing direct F5 DN read used by curve_shift.
+  const uint8_t sm_payload[] = {0xE0, 0x41, 0x5C, 0x70, code};
+  const uint8_t fc_payload[] = {0xE0, 0x41, 0x1A, 0xF1, static_cast<uint8_t>(code - 1), 0x00};
+  if (function_code && code == 0) {
+    query = {};
+    if (manual) {
+      this->publish_manual_query_pending_(code, function_code);
+      if (this->manual_query_status_) this->manual_query_status_->publish_state("invalid_code");
+    }
+    return false;
+  }
+  query.frame = make_estia_first_gen_frame(query.source, query.destination,
+      function_code ? fc_payload : sm_payload, function_code ? sizeof(fc_payload) : sizeof(sm_payload));
+  if (!this->enqueue_command_(query.frame)) {
+    if (manual) this->publish_manual_query_pending_(code, function_code);
+    this->finish_estia_service_query_("queue_failed");
+    return false;
+  }
+  if (manual) {
+    this->publish_manual_query_pending_(code, function_code);
+    if (this->manual_query_status_) this->manual_query_status_->publish_state("queued");
+  }
+  return true;
+}
+
+void ToshibaAbClimate::send_manual_sensor_query(uint8_t code) {
+  this->queue_estia_service_query_(code, false, true);
+}
+
+void ToshibaAbClimate::send_manual_fc_query(uint8_t code) {
+  this->queue_estia_service_query_(code, true, true);
+}
+
+bool ToshibaAbClimate::matches_estia_service_query_(const DataFrame &frame) const {
+  const auto &query = this->estia_service_query_;
+  return query.active && frame.is_tu2c() && frame.size() == query.frame.size() &&
+         std::memcmp(frame.raw, query.frame.raw, frame.size()) == 0;
+}
+
+void ToshibaAbClimate::mark_estia_service_query_sent_(const DataFrame &frame) {
+  if (!this->matches_estia_service_query_(frame) || this->estia_service_query_.transmitted) return;
+  this->estia_service_query_.transmitted = true;
+  this->estia_service_query_.sent_ms = millis();
+  if (this->estia_service_query_.manual && this->manual_query_status_)
+    this->manual_query_status_->publish_state("waiting_response");
+}
+
+bool ToshibaAbClimate::estia_service_response_live_() const {
+  const auto &query = this->estia_service_query_;
+  return this->is_estia_first_gen() && query.active && query.transmitted &&
+         query.source == this->remote_address_ && query.destination == this->master_address_ &&
+         millis() - query.sent_ms <= this->sensor_query_timeout_ms_;
+}
+
+void ToshibaAbClimate::finish_estia_service_query_(const char *status, bool success, uint16_t raw) {
+  const auto query = this->estia_service_query_;
+  if (!query.active) return;
+  // Revoke unsent reads and the transport retry slot before releasing ownership.
+  std::queue<DataFrame> retained;
+  while (!this->write_queue_.empty()) {
+    const auto frame = this->write_queue_.front();
+    this->write_queue_.pop();
+    if (!this->matches_estia_service_query_(frame)) retained.push(frame);
+  }
+  this->write_queue_ = std::move(retained);
+  if (this->last_unconfirmed_command_ && this->matches_estia_service_query_(*this->last_unconfirmed_command_)) {
+    this->last_unconfirmed_command_.reset();
+    this->last_unconfirmed_command_attempts_ = 0;
+    this->last_unconfirmed_command_sent_ms_ = 0;
+  }
+  // An ID-less late SM response cannot be identified. Also keep a short drain
+  // interval after success: duplicate replies must not become the next sample.
+  if (query.transmitted && !query.function_code) {
+    this->estia_service_quarantine_ = true;
+    this->estia_service_quarantine_started_ms_ = millis();
+  }
+  this->estia_service_query_ = {};
+  this->estia_service_publishing_ = true;
+  if (query.manual) {
+    if (success) {
+      char text[8];
+      std::snprintf(text, sizeof(text), "0x%04X", raw);
+      if (this->manual_query_raw_) this->manual_query_raw_->publish_state(text);
+      if (query.function_code && this->manual_query_returned_code_) {
+        std::snprintf(text, sizeof(text), "0x%02X", query.code);
+        this->manual_query_returned_code_->publish_state(text);
+      }
+      if (this->manual_query_value_) this->manual_query_value_->publish_state(
+          query.function_code ? static_cast<float>(raw) : static_cast<float>(static_cast<int16_t>(raw)));
+    }
+    if (this->manual_query_status_) this->manual_query_status_->publish_state(status);
+  }
+  if (!success) ESP_LOGW(TAG, "Service read 0x%02X ended: %s", query.code, status);
+  this->estia_service_publishing_ = false;
+}
+
+void ToshibaAbClimate::cancel_estia_service_query_(const char *status) {
+  this->estia_service_cancelling_ = true;
+  this->finish_estia_service_query_(status);
+  if (this->estia_dn_pending_) {
+    std::queue<DataFrame> retained;
+    while (!this->write_queue_.empty()) {
+      const auto frame = this->write_queue_.front();
+      this->write_queue_.pop();
+      const bool cancelled_dn = frame.is_tu2c() && frame.size() == 10 &&
+          frame.raw[1] == this->estia_dn_source_ && frame.raw[2] == this->estia_dn_dest_ &&
+          frame.raw[3] == 0xE0 && frame.raw[4] == 0x41 && frame.raw[5] == 0x1A &&
+          frame.raw[6] == 0xF5 && frame.raw[7] == this->estia_dn_code_;
+      if (!cancelled_dn) retained.push(frame);
+    }
+    this->write_queue_ = std::move(retained);
+    this->estia_dn_pending_ = false;
+    auto callback = std::move(this->estia_dn_callback_);
+    this->estia_dn_callback_ = {};
+    if (callback) callback(false, 0);
+  }
+  this->estia_service_cancelling_ = false;
+}
+
+void ToshibaAbClimate::check_estia_service_query_timeout_() {
+  const auto &query = this->estia_service_query_;
+  if (!query.active) return;
+  if (!this->is_estia_first_gen() || query.source != this->remote_address_ ||
+      query.destination != this->master_address_) {
+    this->cancel_estia_service_query_("session_changed");
+  } else if (!query.transmitted && millis() - query.queued_ms > ESTIA_SERVICE_QUEUE_TIMEOUT_MS) {
+    this->finish_estia_service_query_("queue_timeout");
+  } else if (query.transmitted && millis() - query.sent_ms > this->sensor_query_timeout_ms_) {
+    this->sensor_query_timeouts_++;
+    this->finish_estia_service_query_(query.mismatch ? "mismatch" : "timeout");
+  }
 }
 
 DataFrame ToshibaAbClimate::make_estia_first_gen_fault_query_() const {
@@ -4657,12 +4865,16 @@ void ToshibaAbClimate::send_estia_first_gen_header_status_() {
 
 bool ToshibaAbClimate::read_estia_first_gen_dn(uint8_t code, EstiaDnReadCallback callback) {
   if (this->read_only_ || !this->is_estia_first_gen() || this->estia_dn_pending_ ||
+      this->estia_service_cancelling_ ||
+      this->estia_service_publishing_ ||
+      this->estia_service_query_.active || this->estia_service_quarantined_() ||
       this->is_initial_frame_send_block_active_(millis())) return false;
   // F5 reads this code; F1/F2 navigate to the next/previous code.
   const uint8_t payload[] = {0xE0, 0x41, 0x1A, 0xF5, code, 0x00};
   auto frame = make_estia_first_gen_frame(this->remote_address_, this->master_address_, payload, sizeof(payload));
   if (!this->enqueue_command_(frame)) return false;
   this->estia_dn_pending_ = true;
+  this->estia_dn_queued_ms_ = millis();
   this->estia_dn_sent_ = false;
   this->estia_dn_code_ = code;
   this->estia_dn_source_ = this->remote_address_;
@@ -4687,6 +4899,10 @@ void ToshibaAbClimate::set_curve_shift(int shift) {
 
 void ToshibaAbClimate::update_estia_dn_() {
   const uint32_t now = millis();
+  if (this->estia_dn_pending_ && !this->estia_dn_sent_ &&
+      now - this->estia_dn_queued_ms_ > ESTIA_SERVICE_QUEUE_TIMEOUT_MS) {
+    this->cancel_estia_service_query_("queue_timeout");
+  }
   if (this->estia_dn_pending_ && this->estia_dn_sent_ && now - this->estia_dn_sent_ms_ >= ESTIA_DN_READ_TIMEOUT_MILLIS) {
     this->estia_dn_pending_ = false;
     auto callback = std::move(this->estia_dn_callback_);
@@ -4819,6 +5035,7 @@ void ToshibaAbClimate::process_received_data_estia_first_gen_(const DataFrame *f
   // affect these AB-master timestamps or the pending refresh.
   if (src == this->master_address_ && this->estia_first_gen_master_online_ &&
       millis() - this->last_master_alive_millis_ > LAST_ALIVE_TIMEOUT_MILLIS) {
+    this->cancel_estia_service_query_("disconnected");
     this->invalidate_estia_first_gen_fault_();
     this->estia_first_gen_fault_refresh_pending_ = true;
   }
@@ -4837,6 +5054,7 @@ void ToshibaAbClimate::process_received_data_estia_first_gen_(const DataFrame *f
     if (this->master_address_auto_ && !this->master_address_confirmed_ && src != this->master_address_) {
       ESP_LOGI(TAG, "Estia first-gen master keepalive from 0x%02X; switching master address from 0x%02X",
                src, this->master_address_);
+      this->cancel_estia_service_query_("session_changed");
       this->master_address_ = src;
     }
     if (src == this->master_address_ && !this->master_address_confirmed_) {
@@ -4952,39 +5170,28 @@ void ToshibaAbClimate::process_received_data_estia_first_gen_(const DataFrame *f
       }
       this->zone1_climate_->publish_state();
     }
-  } else if (src == this->master_address_ &&
-             (frame->raw[2] == this->remote_address_ || frame->raw[2] == 0xFF) &&
-             frame->raw[4] == 0x80 && frame->raw[5] == 0x5C && len > 8) {
+  } else if (src == this->master_address_ && frame->raw[2] == this->remote_address_ &&
+             frame->raw[3] == 0xE0 && frame->raw[4] == 0x80 && len == 0x0C &&
+             frame->raw[5] == 0x1A && this->estia_service_response_live_() &&
+             this->estia_service_query_.function_code) {
+    if (frame->raw[6] != this->estia_service_query_.code) {
+      this->estia_service_query_.mismatch = true;
+      ESP_LOGW(TAG, "Ignoring FC 0x%02X while waiting for 0x%02X", frame->raw[6], this->estia_service_query_.code);
+    } else {
+      this->finish_estia_service_query_("ok", true, frame->raw[7]);
+    }
+  } else if (src == this->master_address_ && frame->raw[2] == this->remote_address_ &&
+             frame->raw[3] == 0xE0 && frame->raw[4] == 0x80 && len == 0x0C &&
+             frame->raw[5] == 0x5C && this->estia_service_response_live_() &&
+             !this->estia_service_query_.function_code) {
     const uint16_t value = encode_uint16(frame->raw[6], frame->raw[7]);
-    bool published_polled_sensor = false;
-    if (this->last_sensor_query_id_ != 0xFF) {
-      for (auto &ps : this->polled_sensors_) {
-        if (ps.id == this->last_sensor_query_id_) {
-          // 0x5C carries signed 16-bit values; -1 C and -2 C are valid
-          // temperatures and must not be treated as sentinels.
-          const float sensor_value = static_cast<float>(static_cast<int16_t>(value)) * ps.scale;
-          if (ps.sensor != nullptr) {
-            ps.sensor->publish_state(sensor_value);
-          }
-          published_polled_sensor = true;
-          ESP_LOGD(TAG, "Estia first-gen sensor: id=0x%02X raw=0x%04X", this->last_sensor_query_id_, value);
-          break;
-        }
-      }
-      this->sensor_query_outstanding_ = false;
-      this->last_sensor_query_id_ = 0xFF;
-    }
-    if (!published_polled_sensor) {
-      ESP_LOGW(TAG, "Ignoring unmatched Estia sensor reply 0x5C raw=0x%04X", value);
-    }
-  } else if (src == this->master_address_ &&
-             (frame->raw[2] == this->remote_address_ || frame->raw[2] == 0xFF) &&
-             frame->raw[4] == 0x80 && frame->raw[5] == 0xA2) {
-    if (this->sensor_query_outstanding_ || this->last_sensor_query_id_ != 0xFF) {
-      ESP_LOGD(TAG, "Estia first-gen sensor not available: id=0x%02X", this->last_sensor_query_id_);
-    }
-    this->sensor_query_outstanding_ = false;
-    this->last_sensor_query_id_ = 0xFF;
+    const uint8_t code = this->estia_service_query_.code;
+    this->finish_estia_service_query_("ok", true, value);
+    this->publish_polled_sensor_value_(code, value, true);
+  } else if (src == this->master_address_ && frame->raw[2] == this->remote_address_ &&
+             frame->raw[3] == 0xE0 && frame->raw[4] == 0x80 && frame->raw[5] == 0xA2 &&
+             this->estia_service_response_live_()) {
+    this->finish_estia_service_query_("not_available");
   } else {
     log_raw_data("Estia first-gen", frame->raw, len);
   }
@@ -5037,6 +5244,7 @@ void ToshibaAbReadOnlySwitch::write_state(bool state) {
 }
 
 void ToshibaAbClimate::set_master_address(uint8_t address) {
+  this->cancel_estia_service_query_("session_changed");
   this->last_master_keepalive_ms_.reset();
   this->master_address_ = address;
   this->tu2c_master_address_ = address;

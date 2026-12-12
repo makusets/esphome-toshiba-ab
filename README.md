@@ -261,6 +261,9 @@ but their UART parity and frame-format settings are not interchangeable.
 
 ### Minimal R410A configuration
 
+Optional [SM/FC service-read actions](docs/estia_service_reads.md) expose manual
+read results and diagnostics alongside the existing scheduled sensor polling.
+
 ```yaml
 uart:
   tx_pin: GPIO15

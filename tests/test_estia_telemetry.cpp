@@ -25,6 +25,18 @@ struct TestEstia : ToshibaAbClimate {
     return command;
   }
   bool commands_empty() const { return raw_write_queue_.empty(); }
+  // Decoder fixtures explicitly establish a transmitted request. The service
+  // transaction tests below exercise this through the real loop/UART boundary.
+  void prepare_estia_sensor_reply(uint8_t code) {
+    this->cancel_estia_service_query_("fixture_reset");
+    this->estia_service_quarantine_ = false;
+    if (code == 0xFF) return;
+    this->boot_millis_ = millis() - INITIAL_FRAME_SEND_BLOCK_MILLIS;
+    this->master_address_confirmed_ = true;
+    assert(this->queue_estia_service_query_(code, false, false));
+    this->mark_estia_service_query_sent_(this->write_queue_.front());
+    this->write_queue_.pop();
+  }
 };
 
 static DataFrame frame(uint8_t type, uint16_t dtype, size_t payload_end) {
@@ -492,8 +504,7 @@ static void first_gen_signed_sensor_checks() {
     return f;
   };
   auto feed = [&](uint16_t value, uint8_t query_id, uint8_t dest = 0x61) {
-    unit.last_sensor_query_id_ = query_id;
-    unit.sensor_query_outstanding_ = query_id != 0xFF;
+    unit.prepare_estia_sensor_reply(query_id);
     auto reply = make_reply(value, dest);
     unit.process_received_data_estia_first_gen_(&reply);
   };
@@ -516,13 +527,12 @@ static void first_gen_signed_sensor_checks() {
   near(outdoor.state, 8.0f);
   // A reply addressed to another remote must not be consumed; our pending
   // query must survive so the next reply addressed to us is still accepted.
-  unit.last_sensor_query_id_ = 0x61;
-  unit.sensor_query_outstanding_ = true;
+  unit.prepare_estia_sensor_reply(0x61);
   auto other_5c = make_reply(0x00A9, 0x60);
   unit.process_received_data_estia_first_gen_(&other_5c);
   near(outdoor.state, 8.0f);
-  assert(unit.sensor_query_outstanding_);
-  assert(unit.last_sensor_query_id_ == 0x61);
+  assert(unit.estia_service_query_.active);
+  assert(unit.estia_service_query_.code == 0x61);
   auto own_5c = make_reply(31, 0x61);
   unit.process_received_data_estia_first_gen_(&own_5c);
   near(outdoor.state, 31.0f);
@@ -535,16 +545,14 @@ static void first_gen_signed_sensor_checks() {
     f.raw[8] = dn_checksum(f.raw, 8);
     return f;
   };
-  unit.last_sensor_query_id_ = 0x61;
-  unit.sensor_query_outstanding_ = true;
+  unit.prepare_estia_sensor_reply(0x61);
   auto other_a2 = make_unavailable(0x60);
   unit.process_received_data_estia_first_gen_(&other_a2);
-  assert(unit.sensor_query_outstanding_);
-  assert(unit.last_sensor_query_id_ == 0x61);
+  assert(unit.estia_service_query_.active);
+  assert(unit.estia_service_query_.code == 0x61);
   auto own_a2 = make_unavailable(0x61);
   unit.process_received_data_estia_first_gen_(&own_a2);
-  assert(!unit.sensor_query_outstanding_);
-  assert(unit.last_sensor_query_id_ == 0xFF);
+  assert(!unit.estia_service_query_.active);
   // Unmatched 0x5C replies must never be published as outdoor temperature.
   feed(0x00A9, 0xFF);
   near(outdoor.state, 31.0f);
@@ -570,8 +578,7 @@ static void first_gen_signed_sensor_checks() {
     return f;
   };
   auto feed_polled = [&](uint16_t value, uint8_t query_id) {
-    polled.last_sensor_query_id_ = query_id;
-    polled.sensor_query_outstanding_ = query_id != 0xFF;
+    polled.prepare_estia_sensor_reply(query_id);
     auto reply = make_polled_reply(value);
     polled.process_received_data_estia_first_gen_(&reply);
   };
@@ -605,8 +612,7 @@ static void first_gen_signed_sensor_checks() {
   sensor::Sensor startup_outdoor;
   startup.add_polled_sensor(0x61, 1.0f, 0, &startup_outdoor);
   auto feed_startup = [&](uint16_t value, uint8_t query_id) {
-    startup.last_sensor_query_id_ = query_id;
-    startup.sensor_query_outstanding_ = query_id != 0xFF;
+    startup.prepare_estia_sensor_reply(query_id);
     auto reply = make_polled_reply(value);
     startup.process_received_data_estia_first_gen_(&reply);
   };
@@ -1488,11 +1494,13 @@ static void master_keepalive_silence_checks() {
     quiet_bus();
     unit.last_master_keepalive_ms_ = millis() - 4500;
     unit.loop();
-    assert(unit.pending_count_ == 1 && !unit.sensor_query_outstanding_ && uart.transmitted == 0);
+    assert(unit.pending_count_ == 1 && !unit.sensor_query_outstanding_ &&
+           !unit.estia_service_query_.active && uart.transmitted == 0);
     assert(unit.receive_data_frame(&ping));
     quiet_bus();
     unit.loop();
-    assert(unit.pending_count_ == 0 && unit.sensor_query_outstanding_ && uart.transmitted > 0);
+    assert(unit.pending_count_ == 0 && uart.transmitted > 0);
+    assert(format == FrameFormat::ESTIA ? unit.estia_service_query_.active : unit.sensor_query_outstanding_);
     unit.set_read_only(true); unit.set_read_only(false);  // Clear queues before retry checks.
     uart.transmitted = 0;
     quiet_bus();
@@ -2351,10 +2359,153 @@ static void test_a0_address_selection_and_ping() {
   assert(fixed.raw_write_queue_.empty());
 }
 
+static void first_gen_service_query_checks() {
+  RecordingUart uart;
+  TestEstia unit;
+  sensor::Sensor value, outdoor;
+  text_sensor::TextSensor status, code, returned, raw, type;
+  unit.set_uart_parent(&uart);
+  unit.set_frame_format(FrameFormat::ESTIA);
+  unit.set_master_address(0x70);
+  unit.set_remote_address(0x61);
+  unit.set_autonomous(false);
+  unit.estia_first_gen_fault_refresh_pending_ = false;
+  unit.boot_millis_ = millis() - INITIAL_FRAME_SEND_BLOCK_MILLIS;
+  unit.set_manual_sensor_query_value_sensor(&value);
+  unit.set_manual_sensor_query_status_text_sensor(&status);
+  unit.set_manual_sensor_query_code_text_sensor(&code);
+  unit.set_manual_sensor_query_returned_code_text_sensor(&returned);
+  unit.set_manual_sensor_query_raw_text_sensor(&raw);
+  unit.set_manual_sensor_query_type_text_sensor(&type);
+  unit.add_polled_sensor(0x61, 1, 0, &outdoor);
+  auto ping = master_keepalive(FrameFormat::ESTIA);
+  assert(unit.receive_data_frame(&ping));
+  auto quiet = [&]() {
+    unit.last_received_frame_millis_ = millis() - 1000;
+    unit.last_sent_frame_millis_ = millis() - 1000;
+    unit.last_tu2c_received_frame_millis_ = millis() - 1000;
+    unit.last_tu2c_sent_frame_millis_ = millis() - 1000;
+    unit.last_master_keepalive_ms_.reset();
+  };
+  auto drain = [&]() {
+    unit.estia_service_quarantine_started_ms_ = millis() - unit.sensor_query_timeout_ms_ - 1;
+  };
+  auto reply = [&](uint8_t opcode, uint16_t data, uint8_t destination = 0x61, uint8_t source = 0x70) {
+    DataFrame frame{};
+    frame.set_tu2c(true);
+    const uint8_t bytes[] = {0x0C, source, destination, 0xE0, 0x80, opcode,
+                            static_cast<uint8_t>(data >> 8), static_cast<uint8_t>(data), 0};
+    std::copy(std::begin(bytes), std::end(bytes), frame.raw);
+    frame.raw[8] = dn_checksum(frame.raw, 8);
+    return frame;
+  };
+  // Queuing is not transmission: even a valid reply must be ignored until TX.
+  unit.send_manual_sensor_query(0x61);
+  assert(status.state == "queued" && code.state == "0x61" && std::isnan(value.state));
+  auto sample = reply(0x5C, 0xFFFC);
+  assert(unit.receive_data_frame(&sample));
+  assert(status.state == "queued" && !outdoor.has_state());
+  unit.send_manual_fc_query(0x1A);  // Busy calls preserve the active manual result.
+  assert(status.state == "queued" && code.state == "0x61");
+  assert(!unit.read_estia_first_gen_dn(0x27, {}));
+  quiet(); unit.loop();
+  assert(status.state == "waiting_response" && uart.writes.size() == 1);
+  const std::vector<uint8_t> expected_sm{0xF0, 0xF0, 0x0C, 0x61, 0x70, 0xE0, 0x41, 0x5C, 0x70, 0x61, 0x2B, 0xA0};
+  assert(uart.writes.back() == expected_sm);
+  for (auto wrong : {reply(0x5C, 100, 0x60), reply(0x5C, 100, 0xFF), reply(0x5C, 100, 0x61, 0x71),
+                     reply(0xA2, 0, 0x60), reply(0x1A, 0x1A37)}) {
+    unit.receive_data_frame(&wrong);
+    assert(unit.estia_service_query_.active && status.state == "waiting_response");
+  }
+  auto corrupt = sample; corrupt.raw[8] ^= 1;
+  assert(!unit.receive_data_frame(&corrupt));
+  assert(unit.receive_data_frame(&sample));
+  near(value.state, -4); near(outdoor.state, -4);
+  assert(status.state == "ok" && raw.state == "0xFFFC" && returned.state.empty());
+  assert(type.state == "service_monitor" && !unit.estia_service_query_.active);
+  unit.send_manual_sensor_query(0x60);
+  assert(status.state == "quarantine" && std::isnan(value.state));
+  assert(unit.receive_data_frame(&sample));
+  near(outdoor.state, -4);  // Duplicate replies cannot become a new sample.
+  drain();
+  // FC N is requested as F1 N-1; the response must repeat N exactly.
+  unit.send_manual_fc_query(0x1A);
+  quiet(); unit.loop();
+  const std::vector<uint8_t> expected_fc{0xF0, 0xF0, 0x0D, 0x61, 0x70, 0xE0, 0x41, 0x1A, 0xF1, 0x19, 0x00, 0x23, 0xA0};
+  assert(uart.writes.back() == expected_fc);
+  auto mismatch = reply(0x1A, 0x1B14);
+  unit.receive_data_frame(&mismatch);
+  assert(unit.estia_service_query_.active && unit.estia_service_query_.mismatch);
+  auto correct = reply(0x1A, 0x1A37);
+  unit.receive_data_frame(&correct);
+  assert(status.state == "ok" && code.state == "0x1A" && returned.state == "0x1A");
+  near(value.state, 55);
+  // Unavailable/timeout leave no usable manual value and expose the reason.
+  unit.send_manual_sensor_query(0x61); quiet(); unit.loop();
+  auto unavailable = reply(0xA2, 0);
+  unit.receive_data_frame(&unavailable);
+  assert(status.state == "not_available" && std::isnan(value.state) && raw.state.empty());
+  drain();
+  unit.send_manual_fc_query(0x1A); quiet(); unit.loop();
+  unit.receive_data_frame(&mismatch);
+  unit.estia_service_query_.sent_ms = millis() - unit.sensor_query_timeout_ms_ - 1;
+  unit.check_estia_service_query_timeout_();
+  assert(status.state == "mismatch" && !unit.estia_service_query_.active);
+  unit.send_manual_sensor_query(0x61); quiet(); unit.loop();
+  unit.estia_service_query_.sent_ms = millis() - unit.sensor_query_timeout_ms_ - 1;
+  unit.check_estia_service_query_timeout_();
+  assert(status.state == "timeout");
+  unit.receive_data_frame(&sample);
+  assert(status.state == "timeout");
+  drain();
+  unit.send_manual_sensor_query(0x61);
+  unit.estia_service_query_.queued_ms = millis() - unit.ESTIA_SERVICE_QUEUE_TIMEOUT_MS - 1;
+  const size_t before_timeout = uart.transmitted;
+  unit.check_estia_service_query_timeout_(); quiet(); unit.loop();
+  assert(status.state == "queue_timeout" && unit.write_queue_.empty() && uart.transmitted == before_timeout);
+  // Cancellation revokes queued frames. Address/protocol changes cannot reuse
+  // old-session responses; changing back does not resurrect the old request.
+  unit.send_manual_fc_query(0x1A);
+  unit.set_remote_address(0x62);
+  assert(status.state == "session_changed" && unit.write_queue_.empty());
+  unit.set_remote_address(0x61);
+  unit.receive_data_frame(&correct);
+  assert(status.state == "session_changed");
+  unit.send_manual_sensor_query(0x61);
+  unit.set_frame_format(FrameFormat::A0);
+  assert(status.state == "session_changed" && !unit.estia_service_query_.active);
+  unit.send_manual_sensor_query(0x61);
+  assert(status.state == "unsupported_frame_format");
+  unit.set_frame_format(FrameFormat::ESTIA);
+  unit.set_master_address(0x70);
+  unit.receive_data_frame(&ping);
+  unit.send_manual_sensor_query(0x61);
+  unit.set_read_only(true); quiet(); unit.loop();
+  assert(status.state == "blocked_read_only" && unit.write_queue_.empty());
+  unit.set_read_only(false);
+  // The existing F5 DN reader and managed F1 FC/SM reads exclude each other.
+  assert(unit.read_estia_first_gen_dn(0x27, {}));
+  unit.send_manual_fc_query(0x1A);
+  assert(status.state == "busy" && !unit.estia_service_query_.active);
+  bool cancelled = false;
+  unit.estia_dn_callback_ = [&](bool ok, uint8_t) { cancelled = !ok; };
+  unit.set_master_address(0x71);
+  assert(cancelled && !unit.estia_dn_pending_ && unit.write_queue_.empty());
+  // A fresh object has no query or restored sample to accept unsolicited data.
+  TestEstia restarted;
+  restarted.set_frame_format(FrameFormat::ESTIA);
+  restarted.set_remote_address(0x61); restarted.set_master_address(0x70);
+  sensor::Sensor after_restart;
+  restarted.add_polled_sensor(0x61, 1, 0, &after_restart);
+  restarted.receive_data_frame(&sample);
+  assert(!after_restart.has_state() && !restarted.estia_service_query_.active);
+}
+
 int main() {
   zone_mode_capability_checks();
   new (&App) Application();
   host::setup_preferences();
+  first_gen_service_query_checks();
   test_a0_address_selection_and_ping();
   a0_restored_slider_checks();
   a0_demand_startup_checks();
