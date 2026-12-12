@@ -8,6 +8,23 @@ namespace esphome
 {
   namespace toshiba_ab
   {
+    template<typename... Ts> class ToshibaAbQuerySensorAction : public Action<Ts...> {
+     public:
+      explicit ToshibaAbQuerySensorAction(ToshibaAbClimate *climate) : climate_(climate) {}
+      TEMPLATABLE_VALUE(uint8_t, address)
+      void play(const Ts &... x) override { climate_->send_manual_sensor_query(this->address_.value(x...)); }
+     protected:
+      ToshibaAbClimate *climate_;
+    };
+
+    template<typename... Ts> class ToshibaAbQueryFcAction : public Action<Ts...> {
+     public:
+      explicit ToshibaAbQueryFcAction(ToshibaAbClimate *climate) : climate_(climate) {}
+      TEMPLATABLE_VALUE(uint8_t, address)
+      void play(const Ts &... x) override { climate_->send_manual_fc_query(this->address_.value(x...)); }
+     protected:
+      ToshibaAbClimate *climate_;
+    };
 
     class ToshibaAbOnDataReceivedTrigger : public Trigger<std::vector<uint8_t>>
     {

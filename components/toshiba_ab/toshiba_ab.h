@@ -917,6 +917,7 @@ class ToshibaAbClimate : public Component, public uart::UARTDevice, public clima
   bool filter_frames_{true};
   void set_master_address(uint8_t address);
   void set_remote_address(uint8_t address) {
+    this->cancel_estia_service_query_("session_changed");
     remote_address_ = std::min(address, static_cast<uint8_t>(TOSHIBA_ESTIA_REMOTE_MAX));
     // A0 represents the same YAML remote address as a two-byte address with
     // a zero mode byte (for example 0x40 becomes 0x0040).
@@ -999,6 +1000,7 @@ class ToshibaAbClimate : public Component, public uart::UARTDevice, public clima
   }
   void set_frame_format(FrameFormat format) {
     this->last_master_keepalive_ms_.reset();
+    this->cancel_estia_service_query_("session_changed");
     data_reader.set_frame_format(format);
     frame_format_auto_ = false;
     frame_format_confirmed_ = true;
@@ -1011,6 +1013,7 @@ class ToshibaAbClimate : public Component, public uart::UARTDevice, public clima
   }
   void set_frame_format_auto() {
     this->last_master_keepalive_ms_.reset();
+    this->cancel_estia_service_query_("session_changed");
     data_reader.set_frame_format(FrameFormat::NORMAL);
     frame_format_auto_ = true;
     frame_format_confirmed_ = false;
@@ -1172,6 +1175,14 @@ class ToshibaAbClimate : public Component, public uart::UARTDevice, public clima
 
   void set_current_sensor(sensor::Sensor *s) { current_sensor_ = s; } // Sensor for current, x10 A
   void send_sensor_query(uint8_t sensor_id); // Send sensor query for a specific sensor ID
+  void send_manual_sensor_query(uint8_t code);
+  void send_manual_fc_query(uint8_t code);
+  void set_manual_sensor_query_value_sensor(sensor::Sensor *sensor) { manual_query_value_ = sensor; }
+  void set_manual_sensor_query_type_text_sensor(text_sensor::TextSensor *sensor) { manual_query_type_ = sensor; }
+  void set_manual_sensor_query_code_text_sensor(text_sensor::TextSensor *sensor) { manual_query_code_ = sensor; }
+  void set_manual_sensor_query_returned_code_text_sensor(text_sensor::TextSensor *sensor) { manual_query_returned_code_ = sensor; }
+  void set_manual_sensor_query_status_text_sensor(text_sensor::TextSensor *sensor) { manual_query_status_ = sensor; }
+  void set_manual_sensor_query_raw_text_sensor(text_sensor::TextSensor *sensor) { manual_query_raw_ = sensor; }
   void add_polled_sensor(uint8_t id, float scale, uint32_t interval_ms, sensor::Sensor *sensor);
 
 //*************************************
@@ -1227,6 +1238,7 @@ class ToshibaAbClimate : public Component, public uart::UARTDevice, public clima
   uint8_t estia_dn_source_{0};
   uint8_t estia_dn_dest_{0};
   uint32_t estia_dn_sent_ms_{0};
+  uint32_t estia_dn_queued_ms_{0};
   EstiaDnReadCallback estia_dn_callback_;
   bool begin_remote_error_autoreset_();
   void update_remote_error_(bool active);
@@ -1354,6 +1366,42 @@ class ToshibaAbClimate : public Component, public uart::UARTDevice, public clima
   void publish_estia_zone1_state_(bool zone1_on, bool is_cooling, bool is_heating, bool automatik,
                                   float setpoint);
   std::vector<PolledSensor> polled_sensors_;
+  // Only first-generation ESTIA uses this context. Other protocols retain
+  // their existing polling state and reply attribution.
+  struct EstiaServiceQuery {
+    bool active{false};
+    bool function_code{false};
+    bool manual{false};
+    bool transmitted{false};
+    bool mismatch{false};
+    uint8_t code{0};
+    uint8_t source{0};
+    uint8_t destination{0};
+    uint32_t queued_ms{0};
+    uint32_t sent_ms{0};
+    DataFrame frame{};
+  } estia_service_query_;
+  static constexpr uint32_t ESTIA_SERVICE_QUEUE_TIMEOUT_MS = 30000;
+  bool estia_service_quarantine_{false};
+  bool estia_service_cancelling_{false};
+  bool estia_service_publishing_{false};
+  uint32_t estia_service_quarantine_started_ms_{0};
+  sensor::Sensor *manual_query_value_{nullptr};
+  text_sensor::TextSensor *manual_query_type_{nullptr};
+  text_sensor::TextSensor *manual_query_code_{nullptr};
+  text_sensor::TextSensor *manual_query_returned_code_{nullptr};
+  text_sensor::TextSensor *manual_query_status_{nullptr};
+  text_sensor::TextSensor *manual_query_raw_{nullptr};
+  bool queue_estia_service_query_(uint8_t code, bool function_code, bool manual);
+  bool estia_service_quarantined_() const;
+  bool matches_estia_service_query_(const DataFrame &frame) const;
+  bool estia_service_response_live_() const;
+  void mark_estia_service_query_sent_(const DataFrame &frame);
+  void check_estia_service_query_timeout_();
+  void finish_estia_service_query_(const char *status, bool success = false, uint16_t raw = 0);
+  void cancel_estia_service_query_(const char *status);
+  void publish_manual_query_pending_(uint8_t code, bool function_code);
+  void publish_manual_query_status_(const char *status);
   void publish_polled_sensor_value_(uint8_t id, uint16_t raw, bool signed_value = false);
   bool always_report_temperature_{false};
   float intake_air_temperature_{NAN};
