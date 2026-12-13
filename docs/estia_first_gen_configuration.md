@@ -30,6 +30,11 @@ remain enabled between operating periods. Night Setback shifts the heating or
 cooling target within configured start/end times; Antibacteria runs a recurring
 programme at a configured time and day interval.
 
+The `heating_resistor_active` flag is the controller's backup-heater **command**
+state, not a measurement of heater current. During defrost/recovery it can assert
+while the backup-heater circuit is off, unmetered or tripped; see the
+[first-generation protocol notes](estia_first_gen_protocol.md) for details.
+
 The existing `dhw_boost` and `antibacteria` switches report their states and send
 commands to change them. No duplicate binary sensors are provided for switchable
 features. Icon visibility also depends on the operating context: Night Setback
