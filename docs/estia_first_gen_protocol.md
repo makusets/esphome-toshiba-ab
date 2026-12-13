@@ -105,9 +105,8 @@ off, unmetered or tripped, and it stays `0` through defrosts that do not call th
 heater. Do not use it as a defrost indicator.
 
 The `0xF0`-`0xF7` accumulation counters are in **100-hour units** (raw `6` = 600 h),
-not 1/100 h. On a first-generation unit the microcomputer counter increased by 15 raw
-units over ~1,488 h (October→December), i.e. one unit per 100 h.
-
+not 1/100 h. On a first-generation unit the microcomputer counter increased by 16 raw
+units over ~1,599 h (8 October → 13 December), i.e. one unit per 100 h.
 
 Byte 7 masks `0x20` (Night Setback) and `0x80` (Antibacteria) report retained
 programme settings that can remain enabled between operating periods. The
