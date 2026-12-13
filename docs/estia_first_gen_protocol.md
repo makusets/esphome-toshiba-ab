@@ -93,19 +93,20 @@ feedback.
 The water-pump status bit can remain set during circulation after heating/cooling
 is disabled. The heating/cooling compressor bit applies in both Heat and Cool.
 
-### Defrost / recovery activity (first-gen R410A, observed)
+### Backup heater command during defrost/recovery
 
-On a first-generation R410A hydrobox (HWS-P805XWHT6-E / HWS-P805HR-E, v3.2,
-`frame_format: estia`) the `raw[8] bit0` flag described above as "heating resistor"
-was observed to assert for the whole defrost and recovery window (14 min 34 s for a
-~5 min defrost), while a physical energy meter showed only ~1.1 kW (no 6 kW
-hydro-unit resistor load). `raw[6]` remained `0x41` (Zone 1 active + Heat) throughout,
-so the Cool/Heat bits do not indicate defrost; `raw[7] bit4` (silent) only changed
-because Home Assistant disabled silent mode for the defrost.
+`raw[8] bit0` is the hydrobox controller's backup-heating-resistor **command** flag,
+not a measurement of heater current. Per the Toshiba Series 5 Hydro Unit Installation
+Manual, function (30) *Backup heater energization control during defrosting* (Hydro FC
+`B9`, default `β = 0 K`) commands the internal backup heater ON during defrost when
+`THO` drops about 2 K below `TSC_F - β`, and holds it through recovery until the water
+temperature recovers. The flag therefore also asserts when the backup-heater circuit is
+off, unmetered or tripped, and it stays `0` through defrosts that do not call the
+heater. Do not use it as a defrost indicator.
 
-On this model, treat `raw[8] bit0` as a controller-reported **defrost/recovery
-activity** flag rather than the 6 kW heating resistor. The mapping from #293 may be
-model-specific. See #314 for the raw capture, power measurements and discussion.
+The `0xF0`-`0xF7` accumulation counters are in **100-hour units** (raw `6` = 600 h),
+not 1/100 h. On a first-generation unit the microcomputer counter increased by 15 raw
+units over ~1,488 h (October→December), i.e. one unit per 100 h.
 
 
 Byte 7 masks `0x20` (Night Setback) and `0x80` (Antibacteria) report retained
