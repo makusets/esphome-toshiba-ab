@@ -86,8 +86,8 @@ static void first_gen_fc_limit_checks() {
   unit.zone1_fc_limits_.update(0x1A,40,millis());quiet();unit.loop();
   assert(unit.raw_write_queue_.empty() && uart.writes.size()==before);
   // OFF remains dispatchable even when an accompanying target is rejected.
-  call=zone.make_call();call.set_mode(climate::CLIMATE_MODE_OFF).set_target_temperature(50);
-  unit.control_estia_zone1(call);
+  auto off_call=zone.make_call();off_call.set_mode(climate::CLIMATE_MODE_OFF).set_target_temperature(50);
+  unit.control_estia_zone1(off_call);
   assert(unit.write_queue_.size()==1 && unit.write_queue_.front().raw[5]==0x21 &&
          unit.write_queue_.front().raw[6]==0x02);unit.write_queue_.pop();
   // Stale limits, read-only and bus-session changes do not use restored defaults.
