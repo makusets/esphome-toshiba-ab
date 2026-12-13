@@ -235,13 +235,13 @@ climate:
 # Outdoor PMV position × 1/10   =   0x74
 # Discharge pressure (PD) × 1/10  =   0x7A
 
-# Micro computer energized accumulation   (time × 1/100)  =   0xF0
-# DHW compressor ON accumulation (time × 1/100) =   0xF1
-# Cooling compressor ON accumulation  (time × 1/100)  =   0xF2
-# Heating compressor ON accumulation  (time × 1/100)  =   0xF3
-# Built-in AC pump operation accumulation (time × 1/100)  =   0xF4
-# DHW cylinder resistor operation accumulation (time × 1/100) =   0xF5
-# Heating resistor operation accumulation (time × 1/100) =   0xF6
-# Heating external booster operation accumulation (time × 1/100) =   0xF7
+# Micro computer energized accumulation   (time × 100 h)  =   0xF0
+# DHW compressor ON accumulation (time × 100 h) =   0xF1
+# Cooling compressor ON accumulation  (time × 100 h)  =   0xF2
+# Heating compressor ON accumulation  (time × 100 h)  =   0xF3
+# Built-in AC pump operation accumulation (time × 100 h)  =   0xF4
+# DHW cylinder resistor operation accumulation (time × 100 h) =   0xF5
+# Heating resistor operation accumulation (time × 100 h) =   0xF6
+# Heating external booster operation accumulation (time × 100 h) =   0xF7
 
 
