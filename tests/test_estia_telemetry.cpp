@@ -2555,11 +2555,14 @@ static void first_gen_service_query_checks() {
   assert(!after_restart.has_state() && !restarted.estia_service_query_.active);
 }
 
+#include "test_estia_fc_limits_host.h"
+
 int main() {
   zone_mode_capability_checks();
   new (&App) Application();
   host::setup_preferences();
   first_gen_service_query_checks();
+  first_gen_fc_limit_checks();
   test_a0_address_selection_and_ping();
   a0_restored_slider_checks();
   a0_demand_startup_checks();

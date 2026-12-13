@@ -126,6 +126,8 @@ CONF_REMOTE_ERROR = "remote_error"
 CONF_FAULT_CODE = "fault_code"
 CONF_FAULT_ACTIVE = "fault_active"
 CONF_MANUAL_SENSOR_QUERY = "manual_sensor_query"
+CONF_ZONE1_FC_LIMITS = "zone1_fc_limits"
+CONF_ZONE1_FC_LIMITS_STATUS = "zone1_fc_limits_status"
 
 #AC Sensors addresses
 
@@ -281,6 +283,10 @@ def _hardware_uart_rx_pin(value):
 
 
 def _add_automatic_entities(config):
+    if config.get(CONF_ZONE1_FC_LIMITS) and config.get(CONF_FRAME_FORMAT, "auto") != "estia":
+        raise cv.Invalid("zone1_fc_limits requires frame_format: estia")
+    if CONF_ZONE1_FC_LIMITS_STATUS in config and not config.get(CONF_ZONE1_FC_LIMITS):
+        raise cv.Invalid("zone1_fc_limits_status requires zone1_fc_limits: true")
     if CONF_MANUAL_SENSOR_QUERY in config and config.get(CONF_FRAME_FORMAT, "auto") != "estia":
         raise cv.Invalid("manual_sensor_query requires frame_format: estia")
     if str(config.get(CONF_FRAME_FORMAT, "auto")).lower() == "a0":
@@ -371,6 +377,10 @@ CONFIG_SCHEMA = cv.All(
             entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
         ),
         cv.Optional(CONF_MANUAL_SENSOR_QUERY): MANUAL_SENSOR_QUERY_SCHEMA,
+        cv.Optional(CONF_ZONE1_FC_LIMITS, default=False): cv.boolean,
+        cv.Optional(CONF_ZONE1_FC_LIMITS_STATUS): text_sensor.text_sensor_schema(
+            entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+        ),
         cv.Optional(CONF_FAULT_CODE): text_sensor.text_sensor_schema(
             entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
         ),
@@ -995,6 +1005,10 @@ async def to_code(config):
     if CONF_REMOTE_ERROR in config:
         sens = await binary_sensor.new_binary_sensor(config[CONF_REMOTE_ERROR])
         cg.add(var.set_remote_error_binary_sensor(sens))
+    cg.add(var.set_zone1_fc_limits(config[CONF_ZONE1_FC_LIMITS]))
+    if CONF_ZONE1_FC_LIMITS_STATUS in config:
+        sens = await text_sensor.new_text_sensor(config[CONF_ZONE1_FC_LIMITS_STATUS])
+        cg.add(var.set_zone1_fc_limits_status(sens))
     if CONF_MANUAL_SENSOR_QUERY in config:
         query = config[CONF_MANUAL_SENSOR_QUERY]
         if "value" in query:

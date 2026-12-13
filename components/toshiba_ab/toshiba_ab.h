@@ -1,4 +1,5 @@
 #pragma once
+#include "estia_fc_limits.h"
 
 #include "esphome/components/binary_sensor/binary_sensor.h"
 #include "esphome/components/climate/climate.h"
@@ -971,6 +972,8 @@ class ToshibaAbClimate : public Component, public uart::UARTDevice, public clima
   bool is_estia_r32() const { return data_reader.frame_format() == FrameFormat::A0; }
   void set_zone2_climate(ToshibaAbEstiaZoneClimate *zone) { zone2_climate_ = zone; }
   void control_estia_zone2(const climate::ClimateCall &call);
+  void set_zone1_fc_limits(bool enabled) { this->zone1_fc_limits_enabled_ = enabled; }
+  void set_zone1_fc_limits_status(text_sensor::TextSensor *sensor) { this->zone1_fc_limits_status_ = sensor; }
   void set_zone1_climate(ToshibaAbEstiaZoneClimate *zone1_climate) { zone1_climate_ = zone1_climate; }
   void set_waterpump_active_binary_sensor(binary_sensor::BinarySensor *sensor) { waterpump_active_binary_sensor_ = sensor; }
   void set_heating_cooling_compressor_active_binary_sensor(binary_sensor::BinarySensor *sensor) {
@@ -1392,6 +1395,24 @@ class ToshibaAbClimate : public Component, public uart::UARTDevice, public clima
   text_sensor::TextSensor *manual_query_returned_code_{nullptr};
   text_sensor::TextSensor *manual_query_status_{nullptr};
   text_sensor::TextSensor *manual_query_raw_{nullptr};
+  bool zone1_fc_limits_enabled_{false};
+  EstiaFcLimits zone1_fc_limits_{};
+  text_sensor::TextSensor *zone1_fc_limits_status_{nullptr};
+  std::string zone1_fc_limits_last_status_;
+  const char *zone1_fc_last_result_{"none"};
+  const char *zone1_fc_last_rejection_{"none"};
+  uint8_t zone1_fc_last_code_{0};
+  float zone1_fc_last_target_{NAN};
+  uint32_t zone1_fc_last_success_ms_{0};
+  bool zone1_fc_poll_attempted_{false};
+  uint32_t zone1_fc_last_poll_ms_{0};
+  uint32_t zone1_fc_last_status_ms_{0};
+  void update_zone1_fc_limits_();
+  void invalidate_zone1_fc_limits_();
+  void publish_zone1_fc_limits_status_(bool force = false);
+  bool validate_zone1_fc_target_(float target, climate::ClimateMode mode);
+  bool allow_zone1_fc_frame_(const DataFrame &frame);
+  bool allow_zone1_fc_wire_(const uint8_t *wire, size_t size);
   bool queue_estia_service_query_(uint8_t code, bool function_code, bool manual);
   bool estia_service_quarantined_() const;
   bool matches_estia_service_query_(const DataFrame &frame) const;

@@ -3163,6 +3163,7 @@ void ToshibaAbClimate::write_bus_frame_(const uint8_t *bytes, size_t size) {
 void ToshibaAbClimate::loop() {
   this->check_estia_service_query_timeout_();
   this->update_estia_dn_();
+  this->update_zone1_fc_limits_();
   if (millis() - this->last_diagnostics_publish_ms_ >= 30000) this->publish_reader_diagnostics_();
 
   const uint32_t now = millis();
@@ -3184,6 +3185,12 @@ void ToshibaAbClimate::loop() {
                              this->has_tu2c_quiet_time_elapsed_(now));
 
   if (bus_can_send) {
+    // A cached limit may expire/change while a write waits for ACK retry.
+    if (this->last_unconfirmed_command_ && !this->allow_zone1_fc_frame_(*this->last_unconfirmed_command_)) {
+      this->last_unconfirmed_command_.reset();
+      this->last_unconfirmed_command_attempts_ = 0;
+      this->last_unconfirmed_command_sent_ms_ = 0;
+    }
     // Do not start a sensor reply timeout while transmission is held off.
     this->drain_sensor_query_queue_();
     optional<DataFrame> frame_to_send{};
@@ -3226,23 +3233,25 @@ void ToshibaAbClimate::loop() {
       auto raw_frame = this->raw_write_queue_.front();
       this->raw_write_queue_.pop();
 
-      std::string payload;
-      payload.reserve(raw_frame.empty() ? 0 : raw_frame.size() * 3 - 1);
-      char buf[3];
-      for (size_t i = 0; i < raw_frame.size(); i++) {
-        if (i > 0) {
-          payload += ':';
+      if (this->allow_zone1_fc_wire_(raw_frame.data(), raw_frame.size())) {
+        std::string payload;
+        payload.reserve(raw_frame.empty() ? 0 : raw_frame.size() * 3 - 1);
+        char buf[3];
+        for (size_t i = 0; i < raw_frame.size(); i++) {
+          if (i > 0) {
+            payload += ':';
+          }
+          std::snprintf(buf, sizeof(buf), "%02X", raw_frame[i]);
+          payload += buf;
         }
-        std::snprintf(buf, sizeof(buf), "%02X", raw_frame[i]);
-        payload += buf;
-      }
 
-      ESP_LOGD(TAG, "Write raw frame: %s", payload.c_str());
-      this->remember_tx_frame_for_echo_(raw_frame.data(), raw_frame.size(), false);
-      this->write_bus_frame_(raw_frame.data(), raw_frame.size());
+        ESP_LOGD(TAG, "Write raw frame: %s", payload.c_str());
+        this->remember_tx_frame_for_echo_(raw_frame.data(), raw_frame.size(), false);
+        this->write_bus_frame_(raw_frame.data(), raw_frame.size());
 
-      if (this->raw_write_queue_.empty() && this->write_queue_.empty()) {
-        ESP_LOGV(TAG, "All frames written");
+        if (this->raw_write_queue_.empty() && this->write_queue_.empty()) {
+          ESP_LOGV(TAG, "All frames written");
+        }
       }
     } else if (!frame_to_send.has_value() && !this->last_unconfirmed_command_.has_value() && !this->write_queue_.empty()) {
       frame_to_send = this->write_queue_.front();
@@ -3258,6 +3267,12 @@ void ToshibaAbClimate::loop() {
       }
     }
 
+    if (frame_to_send.has_value() && !this->allow_zone1_fc_frame_(*frame_to_send)) {
+      this->last_unconfirmed_command_.reset();
+      this->last_unconfirmed_command_attempts_ = 0;
+      this->last_unconfirmed_command_sent_ms_ = 0;
+      frame_to_send.reset();
+    }
     if (frame_to_send.has_value()) {
       last_sent_frame_millis_ = now;
       if (frame_to_send->is_tu2c()) {
@@ -3705,6 +3720,14 @@ void ToshibaAbClimate::control_estia_zone1(const climate::ClimateCall &call) {
     const climate::ClimateMode requested_mode = call.get_mode().value_or(
         this->estia_first_gen_pending_zone1_mode_.value_or(
             this->zone1_climate_ != nullptr ? this->zone1_climate_->mode : climate::CLIMATE_MODE_HEAT));
+    // Validate a combined fixed-mode+target request before emitting mode/power
+    // commands. OFF remains dispatchable even with an invalid companion target.
+    const auto target_mode = requested_mode != climate::CLIMATE_MODE_OFF ? requested_mode :
+        (this->estia_first_gen_auto_mode_active_ ? climate::CLIMATE_MODE_AUTO :
+         this->estia_first_gen_zone1_cooling_ ? climate::CLIMATE_MODE_COOL : climate::CLIMATE_MODE_HEAT);
+    if (requested_mode != climate::CLIMATE_MODE_OFF && call.get_target_temperature().has_value() &&
+        target_mode != climate::CLIMATE_MODE_AUTO &&
+        !this->validate_zone1_fc_target_(*call.get_target_temperature(), target_mode)) return;
     if (call.get_mode().has_value()) {
       this->estia_first_gen_pending_zone1_mode_.reset();
       if (requested_mode == climate::CLIMATE_MODE_OFF) {
@@ -3917,7 +3940,7 @@ void ToshibaAbClimate::set_read_only(bool en) {
 }
 
 bool ToshibaAbClimate::enqueue_command_(const DataFrame &command) {
-  if (this->read_only_) return false;
+  if (this->read_only_ || !this->allow_zone1_fc_frame_(command)) return false;
 
   std::queue<DataFrame> queued = this->write_queue_;
   const size_t command_size = command.size();
@@ -3961,7 +3984,7 @@ void ToshibaAbClimate::send_estia_a0_ping_() {
 
 bool ToshibaAbClimate::enqueue_raw_frame_(const std::vector<uint8_t> &raw_frame) {
   if (!this->remote_address_available_ && this->is_a0_controller_frame_(raw_frame)) return false;
-  if (this->read_only_) return false;
+  if (this->read_only_ || !this->allow_zone1_fc_wire_(raw_frame.data(), raw_frame.size())) return false;
   // An opaque read from our identity cannot be distinguished from a managed
   // response later. Keep these reads inside the attributed query/DN APIs.
   if (this->is_estia_first_gen() && raw_frame.size() >= 10 &&
@@ -4643,6 +4666,7 @@ void ToshibaAbClimate::send_estia_first_gen_zone1_mode(climate::ClimateMode mode
 void ToshibaAbClimate::send_estia_first_gen_zone1_setpoint(float target_temp, climate::ClimateMode mode) {
   if (this->read_only_) return;
   if (mode != climate::CLIMATE_MODE_HEAT && mode != climate::CLIMATE_MODE_COOL) return;
+  if (!this->validate_zone1_fc_target_(target_temp, mode)) return;
   const bool cooling = mode == climate::CLIMATE_MODE_COOL;
   const float minimum = cooling ? 7.0f : 20.0f;
   const float maximum = cooling ? 25.0f : 65.0f;
@@ -4685,6 +4709,94 @@ void ToshibaAbClimate::publish_manual_query_status_(const char *status) {
   this->estia_service_publishing_ = true;
   if (this->manual_query_status_) this->manual_query_status_->publish_state(status);
   this->estia_service_publishing_ = was_publishing;
+}
+
+void ToshibaAbClimate::invalidate_zone1_fc_limits_() {
+  this->zone1_fc_limits_.clear();
+  this->zone1_fc_poll_attempted_ = false;
+  this->zone1_fc_last_result_ = "invalidated";
+  this->publish_zone1_fc_limits_status_(true);
+}
+
+void ToshibaAbClimate::publish_zone1_fc_limits_status_(bool force) {
+  if (!this->zone1_fc_limits_enabled_) return;
+  const uint32_t now = millis();
+  if (!force && now - this->zone1_fc_last_status_ms_ < 1000) return;
+  this->zone1_fc_last_status_ms_ = now;
+  char status[220];
+  const auto &limits = this->zone1_fc_limits_;
+  std::snprintf(status, sizeof(status),
+                "heat=%s[%u..%u] cool=%s[%u..%u] last_fc=0x%02X result=%s last_ok_ms=%" PRIu32
+                " target=%.2f rejected=%s",
+                limits.reason(false, now), limits.values[1].degrees, limits.values[0].degrees,
+                limits.reason(true, now), limits.values[3].degrees, limits.values[2].degrees,
+                this->zone1_fc_last_code_, this->zone1_fc_last_result_, this->zone1_fc_last_success_ms_,
+                this->zone1_fc_last_target_, this->zone1_fc_last_rejection_);
+  if (this->zone1_fc_limits_last_status_ == status) return;
+  this->zone1_fc_limits_last_status_ = status;  // Update before synchronous callbacks.
+  ESP_LOGD(TAG, "Zone 1 FC limits: %s", status);
+  if (this->zone1_fc_limits_status_) this->zone1_fc_limits_status_->publish_state(status);
+}
+
+void ToshibaAbClimate::update_zone1_fc_limits_() {
+  if (!this->zone1_fc_limits_enabled_ || !this->is_estia_first_gen()) return;
+  this->zone1_fc_limits_.expire(millis());
+  this->publish_zone1_fc_limits_status_();
+  // Reuse PR319's owner; never displace a command, manual read, DN read or quarantine.
+  if (this->read_only_ || !this->remote_address_available_ || !this->master_address_confirmed_ ||
+      !this->estia_first_gen_master_online_ || this->is_initial_frame_send_block_active_(millis()) ||
+      this->estia_service_query_.active || this->estia_dn_pending_ || this->estia_service_publishing_ ||
+      this->estia_service_cancelling_ || this->estia_service_quarantined_() ||
+      !this->write_queue_.empty() || !this->raw_write_queue_.empty() || this->last_unconfirmed_command_) return;
+  const uint32_t now = millis();
+  if (this->zone1_fc_poll_attempted_ && now - this->zone1_fc_last_poll_ms_ < 5000) return;
+  const bool heat = this->zone1_climate_ == nullptr || this->zone1_climate_->traits().supports_mode(climate::CLIMATE_MODE_HEAT);
+  const bool cool = this->zone1_climate_ == nullptr || this->zone1_climate_->traits().supports_mode(climate::CLIMATE_MODE_COOL);
+  const uint8_t code = this->zone1_fc_limits_.due(now, heat, cool);
+  if (code != 0 && this->queue_estia_service_query_(code, true, false)) {
+    this->zone1_fc_limits_.attempted(code, now);
+    this->zone1_fc_last_poll_ms_ = now;
+    this->zone1_fc_poll_attempted_ = true;
+  }
+}
+
+bool ToshibaAbClimate::validate_zone1_fc_target_(float target, climate::ClimateMode mode) {
+  if (!this->zone1_fc_limits_enabled_ || !this->is_estia_first_gen()) return true;
+  this->zone1_fc_limits_.expire(millis());
+  this->zone1_fc_last_target_ = target;
+  const bool cool = mode == climate::CLIMATE_MODE_COOL;
+  const char *reason = this->zone1_fc_limits_.reason(cool, millis());
+  if (mode != climate::CLIMATE_MODE_HEAT && !cool) reason = "invalid_mode";
+  else if (this->zone1_fc_limits_.contains(cool, target, millis())) {
+    this->zone1_fc_last_rejection_ = "none";
+    this->publish_zone1_fc_limits_status_(true);
+    // A diagnostic callback can change the bus identity or enable read-only.
+    return !this->read_only_ && this->is_estia_first_gen() &&
+           this->zone1_fc_limits_.contains(cool, target, millis());
+  } else if (reason[0] == 'r') reason = "outside_limits";
+  this->zone1_fc_last_rejection_ = reason;
+  ESP_LOGW(TAG, "Rejecting Zone 1 %s target %.2f C: FC limits %s", cool ? "cooling" : "heating", target, reason);
+  this->publish_zone1_fc_limits_status_(true);
+  return false;
+}
+
+bool ToshibaAbClimate::allow_zone1_fc_frame_(const DataFrame &frame) {
+  if (!this->zone1_fc_limits_enabled_ || !this->is_estia_first_gen() || !frame.is_tu2c() ||
+      frame.size() != 12 || frame.raw[3] != 0xE0 || frame.raw[4] != 0x01 || frame.raw[5] != 0x23) return true;
+  const uint8_t selection = frame.raw[6] & 0x03;
+  if (selection == 0) return true;  // DHW-only write, not a Zone 1 fixed target.
+  const auto mode = selection == 1 ? climate::CLIMATE_MODE_COOL :
+                    selection == 2 ? climate::CLIMATE_MODE_HEAT : climate::CLIMATE_MODE_AUTO;
+  return this->validate_zone1_fc_target_(frame.raw[7] / 2.0f - 16.0f, mode);
+}
+
+bool ToshibaAbClimate::allow_zone1_fc_wire_(const uint8_t *wire, size_t size) {
+  if (!this->zone1_fc_limits_enabled_ || !this->is_estia_first_gen() || size != 15 ||
+      wire[0] != 0xF0 || wire[1] != 0xF0 || wire[2] != 0x0F || wire[14] != 0xA0) return true;
+  DataFrame frame{};
+  frame.set_tu2c(true);
+  std::memcpy(frame.raw, wire + 2, 12);
+  return this->allow_zone1_fc_frame_(frame);
 }
 
 bool ToshibaAbClimate::queue_estia_service_query_(uint8_t code, bool function_code, bool manual) {
@@ -4800,6 +4912,15 @@ void ToshibaAbClimate::finish_estia_service_query_(const char *status, bool succ
   this->estia_service_query_ = {};
   const bool was_publishing = this->estia_service_publishing_;
   this->estia_service_publishing_ = true;
+  if (this->zone1_fc_limits_enabled_ && query.function_code && EstiaFcLimits::index(query.code) >= 0) {
+    this->zone1_fc_last_code_ = query.code;
+    this->zone1_fc_last_result_ = status;
+    if (success) {
+      if (!this->zone1_fc_limits_.update(query.code, raw, millis())) this->zone1_fc_last_result_ = "invalid_value";
+      else this->zone1_fc_last_success_ms_ = millis();
+    } else if (std::strcmp(status, "not_available") == 0) this->zone1_fc_limits_.unavailable(query.code);
+    this->publish_zone1_fc_limits_status_(true);
+  }
   if (query.manual) {
     if (success) {
       char text[8];
@@ -4822,6 +4943,8 @@ void ToshibaAbClimate::finish_estia_service_query_(const char *status, bool succ
 void ToshibaAbClimate::cancel_estia_service_query_(const char *status) {
   const bool was_cancelling = this->estia_service_cancelling_;
   this->estia_service_cancelling_ = true;
+  if (std::strcmp(status, "session_changed") == 0 || std::strcmp(status, "disconnected") == 0 ||
+      std::strcmp(status, "blocked_read_only") == 0) this->invalidate_zone1_fc_limits_();
   this->finish_estia_service_query_(status);
   if (this->estia_dn_pending_) {
     ESP_LOGW(TAG, "DN read 0x%02X (0x%02X -> 0x%02X) cancelled: %s",

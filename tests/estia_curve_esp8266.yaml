@@ -24,6 +24,9 @@ climate:
     name: Estia DHW
     id: toshiba_estia
     frame_format: estia
+    zone1_fc_limits: true
+    zone1_fc_limits_status:
+      name: Zone 1 FC guard
     zone1_climate:
       supports_heat: false
       supports_auto: false
