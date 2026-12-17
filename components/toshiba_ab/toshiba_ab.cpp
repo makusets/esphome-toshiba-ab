@@ -4719,10 +4719,6 @@ bool ToshibaAbClimate::queue_estia_service_query_(uint8_t code, bool function_co
   query.source = this->remote_address_;
   query.destination = this->master_address_;
   query.queued_ms = millis();
-  // Captured wall-controller FC navigation requests N-1 and returns code N.
-  // This is distinct from the existing direct F5 DN read used by curve_shift.
-  const uint8_t sm_payload[] = {0xE0, 0x41, 0x5C, 0x70, code};
-  const uint8_t fc_payload[] = {0xE0, 0x41, 0x1A, 0xF1, static_cast<uint8_t>(code - 1), 0x00};
   if (function_code && code == 0) {
     query = {};
     if (manual) {
@@ -4731,6 +4727,24 @@ bool ToshibaAbClimate::queue_estia_service_query_(uint8_t code, bool function_co
     }
     return false;
   }
+  // F1 requests the entry AFTER the cursor. Only the cursor changes, never
+  // query.code: a wrap to 01 must not satisfy a request for another FC.
+  // These jumps were captured on the HWS-P1105XWHT9-E wall controller.
+  // The manual omits valid entries (e.g. 17), so don't derive gaps from it.
+  // FC01 already works from 00. Direct F5 DN reads use a separate path.
+  constexpr auto fc_cursor = [](uint8_t target) -> uint8_t {
+    switch (target) {
+      case 0x15: return 0x0F;
+      case 0x29: return 0x27;
+      case 0x2B: return 0x29;
+      case 0x42: return 0x40;
+      case 0x50: return 0x4E;
+      case 0x52: return 0x50;
+      default: return static_cast<uint8_t>(target - 1);
+    }
+  };
+  const uint8_t sm_payload[] = {0xE0, 0x41, 0x5C, 0x70, code};
+  const uint8_t fc_payload[] = {0xE0, 0x41, 0x1A, 0xF1, function_code ? fc_cursor(code) : uint8_t{0}, 0x00};
   query.frame = make_estia_first_gen_frame(query.source, query.destination,
       function_code ? fc_payload : sm_payload, function_code ? sizeof(fc_payload) : sizeof(sm_payload));
   if (!this->enqueue_command_(query.frame)) {

@@ -84,8 +84,15 @@ the generic raw-frame/action and `send_command` routes reject those service
 requests so their unidentified replies cannot contaminate managed reads.
 Other raw traffic and other protocols retain their existing behavior.
 
-The F1 request format comes from the earlier local R410A implementation validated
-with an HWS-P1105H8R-E / HWS-P1105XWHT9-E and HWS-AMS54 controller. Regression tests
-check framing and attribution with a recording UART. They do not establish
-physical device behavior after this port; a new hardware validation remains
-required before deploying it.
+### F1 menu navigation
+
+F1 returns the item after the supplied cursor. On an HWS-P1105XWHT9-E with
+HWS-AMS54, the wall controller used these cursor -> target pairs (hex):
+`0F -> 15`, `27 -> 29`, `29 -> 2B`, `40 -> 42`, `4E -> 50`, `50 -> 52`.
+Other codes retain the target minus one convention. Menu layouts may vary.
+Only the outgoing cursor changes. A reply for FC01 after a menu wrap cannot
+satisfy FC29 or FC2B. Direct F5 DN reads use a separate path.
+
+With frequent scheduled sensor reads, the queue and SM drain interval can
+leave few openings for manual requests. On `busy` or `quarantine`, wait for
+an idle interval before retrying. Space out scheduled polling if necessary.

@@ -2428,7 +2428,7 @@ static void first_gen_service_query_checks() {
   assert(unit.receive_data_frame(&sample));
   near(outdoor.state, -4);  // Duplicate replies cannot become a new sample.
   drain();
-  // FC N is requested as F1 N-1; the response must repeat N exactly.
+  // FC1A follows FC19. The response must repeat the requested code exactly.
   unit.send_manual_fc_query(0x1A);
   quiet(); unit.loop();
   const std::vector<uint8_t> expected_fc{0xF0, 0xF0, 0x0D, 0x61, 0x70, 0xE0, 0x41, 0x1A, 0xF1, 0x19, 0x00, 0x23, 0xA0};
@@ -2440,6 +2440,29 @@ static void first_gen_service_query_checks() {
   unit.receive_data_frame(&correct);
   assert(status.state == "ok" && code.state == "0x1A" && returned.state == "0x1A");
   near(value.state, 55);
+  // Check captured F1 menu jumps and adjacent entries through the real UART queue.
+  // A cursor in a gap used to return FC01. Never attribute that reply to the target.
+  constexpr uint8_t navigation[][2] = {{0x01, 0x00}, {0x15, 0x0F}, {0x29, 0x27}, {0x2B, 0x29},
+                                       {0x2C, 0x2B}, {0x42, 0x40}, {0x50, 0x4E}, {0x52, 0x50}};
+  for (const auto &entry : navigation) {
+    const uint8_t target = entry[0];
+    const auto count = uart.writes.size();
+    unit.send_manual_fc_query(target);
+    quiet(); unit.loop();
+    assert(uart.writes.size() == count + 1);
+    const auto &sent = uart.writes.back();
+    assert(sent.size() == 13 && sent[8] == 0xF1 && sent[9] == entry[1]);
+    if (target == 0x29 || target == 0x2B) {
+      auto wrapped = reply(0x1A, 0x010F);
+      unit.receive_data_frame(&wrapped);
+      assert(unit.estia_service_query_.active && unit.estia_service_query_.mismatch);
+      assert(std::isnan(value.state));
+    }
+    auto matched = reply(0x1A, (target << 8) | 0x0A);
+    unit.receive_data_frame(&matched);
+    assert(status.state == "ok" && !unit.estia_service_query_.active);
+    near(value.state, 10);
+  }
   // Unavailable/timeout leave no usable manual value and expose the reason.
   unit.send_manual_sensor_query(0x61); quiet(); unit.loop();
   auto unavailable = reply(0xA2, 0);
