@@ -1360,6 +1360,18 @@ static void first_gen_dhw_demand_checks() {
   assert(uart.transmitted == 0 && unit.write_queue_.empty() && unit.commands_empty());
 }
 
+// Captured HM keep-alive from indoor unit 0x00, CRC-16/MCRF4XX trailer included.
+static const std::vector<uint8_t> HM_MASTER_PING{0xA0, 0x00, 0x10, 0x07, 0x00, 0x08, 0x00,
+                                                 0x00, 0xFE, 0x00, 0x8A, 0x75, 0x05};
+
+// Decode an HM wire frame with the production reader.
+static DataFrame hm_wire_frame(const std::vector<uint8_t> &wire) {
+  DataFrameReader reader;
+  reader.set_frame_format(FrameFormat::HM);
+  for (size_t i = 0; i < wire.size(); ++i) assert(reader.put(wire[i]) == (i + 1 == wire.size()));
+  return reader.frame;
+}
+
 static DataFrame master_keepalive(FrameFormat format) {
   DataFrame f{};
   if (format == FrameFormat::A0) {
@@ -1375,11 +1387,9 @@ static DataFrame master_keepalive(FrameFormat format) {
     std::copy(std::begin(bytes), std::end(bytes), f.raw);
     f.raw[6] = dn_checksum(f.raw, 6);
   } else if (format == FrameFormat::HM) {
-    // Exercise the same conversion used by the HM wire reader. Its checksum
-    // algorithm is unknown; receive_data_frame intentionally tolerates it.
-    const uint8_t wire[] = {0xA0, 0x00, 0x10, 0x07, 0x00, 0x08, 0x00, 0x00, 0xFE, 0x00, 0x8A, 0x00};
-    std::copy(std::begin(wire), std::end(wire), f.raw);
-    assert(DataFrameReader::canonicalize_hm_frame(&f, sizeof(wire)));
+    // The HM wire reader validates the CRC-16 trailer and canonicalises.
+    f = hm_wire_frame(HM_MASTER_PING);
+    assert(f.validate_hm_crc16());
   } else {
     f.source = 0x00; f.dest = 0xFE; f.opcode1 = OPCODE_PING; f.data_length = 2;
     f.data[0] = 0x80; f.data[1] = 0x8A;
@@ -1446,13 +1456,20 @@ static void master_keepalive_silence_checks() {
     }
     assert(unit.receive_data_frame(&other));
     assert(*unit.last_master_keepalive_ms_ == 123456);  // Another source cannot rephase us.
-    if (format != FrameFormat::HM) {
-      other = ping;
+    other = ping;
+    if (format == FrameFormat::HM) {
+      // HM checksums are on the wire: corrupt a payload bit before decoding.
+      auto wire = HM_MASTER_PING;
+      wire[10] ^= 1;
+      other = hm_wire_frame(wire);
+    } else {
       const size_t size = other.is_estia() ? other.estia_size() : other.size();
       other.raw[size - 1] ^= 1;
-      assert(!unit.receive_data_frame(&other));
-      assert(*unit.last_master_keepalive_ms_ == 123456);
     }
+    const uint32_t crc_failures = unit.crc_failure_count_;
+    assert(!unit.receive_data_frame(&other));
+    assert(unit.crc_failure_count_ == crc_failures + 1);
+    assert(*unit.last_master_keepalive_ms_ == 123456);
     auto quiet_bus = [&]() {
       unit.last_received_frame_millis_ = millis() - 1000;
       unit.last_sent_frame_millis_ = millis() - 1000;

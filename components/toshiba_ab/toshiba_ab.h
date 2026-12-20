@@ -207,6 +207,23 @@ struct PolledSensor {
   sensor::Sensor *sensor;         // target sensor to publish into
 };
 
+// CRC-16/MCRF4XX: poly 0x8408 (reflected 0x1021), init 0xFFFF, no final XOR.
+// Used by A0/Estia frames and by the trailer of HM frames, both over the
+// complete frame including the A0:00 prefix. Pass a previous result as `crc`
+// to continue over non-contiguous data.
+inline uint16_t crc16_mcrf4xx(const uint8_t *data, size_t len, uint16_t crc = 0xFFFF) {
+  for (size_t i = 0; i < len; i++) {
+    crc ^= data[i];
+    for (uint8_t b = 0; b < 8; b++) {
+      if (crc & 1)
+        crc = (crc >> 1) ^ 0x8408;
+      else
+        crc >>= 1;
+    }
+  }
+  return crc;
+}
+
 
 struct DataFrame {
   union {
@@ -276,6 +293,20 @@ struct DataFrame {
   void set_estia_len(uint8_t len) { estia_len_ = len; }
   uint8_t estia_len() const { return estia_len_; }
 
+  // HM A0:00-wrapped frames end in a CRC-16/MCRF4XX trailer that the reader
+  // checks before canonicalisation removes the wrapper. Keep the result here,
+  // outside the union, so receive_data_frame() can reject a mismatch.
+  void set_hm_crc16(uint16_t received, uint16_t calculated) {
+    hm_crc16_checked_ = true;
+    hm_crc16_received_ = received;
+    hm_crc16_calculated_ = calculated;
+  }
+  void clear_hm_crc16() { hm_crc16_checked_ = false; }
+  bool hm_crc16_checked() const { return hm_crc16_checked_; }
+  uint16_t hm_crc16_received() const { return hm_crc16_received_; }
+  uint16_t hm_crc16_calculated() const { return hm_crc16_calculated_; }
+  bool validate_hm_crc16() const { return hm_crc16_checked_ && hm_crc16_received_ == hm_crc16_calculated_; }
+
   // Estia A0-protocol: raw[] stores bytes AFTER the A0:00 prefix
   // raw[0]=Type, raw[1]=Len(LL), raw[2]=0x00, raw[3:4]=Src, raw[5:6]=Dst, raw[7:8]=DataType, ..., CRC16
   // Bytes in raw[] = LL + 4 (type + len + 0x00 + src/dst/dtype header + payload + CRC)
@@ -294,28 +325,10 @@ struct DataFrame {
     size_t s = estia_size();
     if (s < 6) return 0;
 
-    // CRC-16/MCRF4XX: poly 0x8408 (reflected 0x1021), init 0xFFFF
-    auto crc_byte = [](uint16_t crc, uint8_t b) -> uint16_t {
-      crc ^= b;
-      for (uint8_t i = 0; i < 8; i++) {
-        if (crc & 1)
-          crc = (crc >> 1) ^ 0x8408;
-        else
-          crc >>= 1;
-      }
-      return crc;
-    };
-
-    uint16_t crc = 0xFFFF;
     // A0:00 prefix is NOT stored in raw[] but IS part of the CRC
-    crc = crc_byte(crc, 0xA0);
-    crc = crc_byte(crc, 0x00);
+    static const uint8_t PREFIX[] = {0xA0, 0x00};
     // Then the frame data (excluding the 2-byte CRC at the end)
-    size_t len = s - 2;
-    for (size_t i = 0; i < len; i++) {
-      crc = crc_byte(crc, raw[i]);
-    }
-    return crc;
+    return crc16_mcrf4xx(raw, s - 2, crc16_mcrf4xx(PREFIX, sizeof(PREFIX)));
   }
 
   bool validate_estia_crc() const {
@@ -349,6 +362,9 @@ struct DataFrame {
   bool tu2c_{false};
   bool estia_{false};
   uint8_t estia_len_{0};  // LL byte from A0-protocol (not in union, won't be clobbered)
+  bool hm_crc16_checked_{false};
+  uint16_t hm_crc16_received_{0};
+  uint16_t hm_crc16_calculated_{0};
 };
 
 enum class FrameFormat : uint8_t {
@@ -643,7 +659,8 @@ struct DataFrameReader {
         reset(true);
         return false;
       }
-      expected_total_ = DATA_OFFSET_FROM_START + frame.data_length + 1;  // 4 + len + crc
+      // 4 + len + crc; A0:00-wrapped HM frames end in a 2-byte CRC-16.
+      expected_total_ = DATA_OFFSET_FROM_START + frame.data_length + (is_hm_wrapped_frame_() ? 2 : 1);
     }
 
     if (!normal_restart_lookahead_byte) {
@@ -674,13 +691,19 @@ struct DataFrameReader {
         // exactly the same data[] offsets as classic TCC-Link
         // (STATUS_DATA_*_BYTE constants). Net change to the frame size
         // is therefore −5 bytes (strip 6 wrapper + insert 1 padding).
-        if (frame_format_ == FrameFormat::HM
-            && frame.raw[0] == 0xA0 && frame.raw[1] == 0x00
-            && frame.data_length >= 7) {
-          DataFrameReader::canonicalize_hm_frame(&frame, expected_total_);
-          // CRC algorithm for HM hasn't been derived yet — accept the
-          // frame but flag the CRC as unvalidated so callers can decide.
-          crc_valid = false;
+        //
+        // Wrapped frames end in a CRC-16/MCRF4XX (high byte first) over
+        // the whole wire frame including A0:00, so validate it before the
+        // wrapper is removed.
+        frame.clear_hm_crc16();
+        if (is_hm_wrapped_frame_()) {
+          const uint16_t crc_offset = expected_total_ - 2;
+          frame.set_hm_crc16((frame.raw[crc_offset] << 8) | frame.raw[crc_offset + 1],
+                             crc16_mcrf4xx(frame.raw, crc_offset));
+          crc_valid = frame.validate_hm_crc16();
+          if (frame.data_length >= 7) {
+            DataFrameReader::canonicalize_hm_frame(&frame, expected_total_);
+          }
         } else {
           crc_valid = frame.validate_crc();
         }
@@ -709,7 +732,6 @@ struct DataFrameReader {
         hm_frame->data_length < 7) {
       return false;
     }
-    const uint8_t crc_byte = hm_frame->raw[total - 1];
     const uint8_t new_src = hm_frame->raw[6];
     const uint8_t new_dst = hm_frame->raw[8];
     const uint8_t new_data_length = hm_frame->data_length - 5;
@@ -724,7 +746,10 @@ struct DataFrameReader {
     hm_frame->raw[1] = new_dst;
     hm_frame->raw[3] = new_data_length;
     hm_frame->data_length = new_data_length;
-    hm_frame->raw[DATA_OFFSET_FROM_START + new_data_length] = crc_byte;
+    // The wire trailer does not cover the canonical bytes (the HM reader
+    // validates it beforehand), so store the classic XOR checksum to keep
+    // the canonical frame self-consistent.
+    hm_frame->raw[DATA_OFFSET_FROM_START + new_data_length] = hm_frame->calculate_crc();
     return true;
   }
 
@@ -744,6 +769,11 @@ struct DataFrameReader {
   }
 
 private:
+  // Valid once the first two bytes are buffered.
+  bool is_hm_wrapped_frame_() const {
+    return frame_format_ == FrameFormat::HM && frame.raw[0] == 0xA0 && frame.raw[1] == 0x00;
+  }
+
   void reset_normal_restart_state_() {
     for (auto &candidate : normal_restart_candidates_) {
       candidate.marker_index = 0;
@@ -848,6 +878,7 @@ private:
     frame.reset();
     frame.set_tu2c(false);
     frame.set_estia(false);
+    frame.clear_hm_crc16();
     crc_valid       = false;
     complete        = false;
     data_index_     = 0;

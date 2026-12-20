@@ -18,10 +18,16 @@ work/test_reader_resync
 
 Keep assertions enabled (do not define `NDEBUG`). No hardware is needed.
 
+`tests/test_reader_hm.cpp` builds the same way. It replays captured HM wire
+frames (issue #323) and checks the two-byte CRC-16/MCRF4XX trailer on
+`A0:00`-wrapped frames: single and back-to-back frames, a status frame
+following a remote frame with and without idle gaps, a flipped bit, a truncated
+frame, the canonical layout, and unwrapped frames keeping the one-byte trailer.
+
 The host integration suite also verifies the pre-keep-alive transmit hold-off
 for Normal, HM, TU2C, first-generation ESTIA and A0. Checks cover the 4.5-second
 boundary, late/missing keep-alives, clock rollover and timestamp zero, source and
-checksum rejection (with HM's existing limitation), independent status traffic,
+checksum rejection (HM via its wire CRC-16 trailer), independent status traffic,
 queued/raw frames, sensor-query deferral, command retries and post-RX silence.
 
 ## Estia R32 telemetry

@@ -3026,13 +3026,23 @@ bool ToshibaAbClimate::receive_data_frame(const struct DataFrame *frame) {
     }
   }
 
+  // HM A0:00-wrapped frames: the reader checked the wire CRC-16 trailer
+  // before canonicalising, which replaced it with a matching XOR checksum.
+  if (frame->hm_crc16_checked() && !frame->validate_hm_crc16()) {
+    this->record_crc_failure_();
+    ESP_LOGW(TAG, "HM CRC-16 check failed (received=0x%04X calculated=0x%04X)", frame->hm_crc16_received(),
+             frame->hm_crc16_calculated());
+    log_data_frame("Failed frame", frame);
+    return false;
+  }
+
   const uint8_t received_crc = frame->crc();
   const uint8_t calculated_crc = frame->calculate_crc();
   if (!frame->is_tu2c() && received_crc != calculated_crc) {
     // Classic TCC-Link: the XOR CRC is the unit's actual algorithm, so a
-    // mismatch means the frame is corrupt — drop it. The HM variant uses
-    // a different (still-undecoded) CRC algorithm, so every frame fails
-    // the XOR check by design; tolerate the mismatch and process anyway.
+    // mismatch means the frame is corrupt — drop it. HM frames without the
+    // A0:00 wrapper (e.g. sensor replies) use a still-undecoded checksum,
+    // so tolerate the mismatch for them and process anyway.
     if (!this->is_hm_variant()) {
       this->record_crc_failure_();
       // The XOR syndrome helps distinguish a recurring flipped bit from
@@ -4064,19 +4074,7 @@ bool ToshibaAbClimate::send_raw_frame_from_text(const std::string &frame_text) {
 
 // ── Estia A0-protocol: build and enqueue raw frame ──
 
-static uint16_t estia_crc16(const uint8_t *data, size_t len) {
-  uint16_t crc = 0xFFFF;
-  for (size_t i = 0; i < len; i++) {
-    crc ^= data[i];
-    for (uint8_t b = 0; b < 8; b++) {
-      if (crc & 1)
-        crc = (crc >> 1) ^ 0x8408;
-      else
-        crc >>= 1;
-    }
-  }
-  return crc;
-}
+static uint16_t estia_crc16(const uint8_t *data, size_t len) { return crc16_mcrf4xx(data, len); }
 
 void ToshibaAbClimate::send_estia_tracked_(const uint8_t *frame, size_t len, uint16_t ack_dtype) {
   std::vector<uint8_t> raw(frame, frame + len);
