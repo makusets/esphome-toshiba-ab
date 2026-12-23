@@ -3031,20 +3031,16 @@ bool ToshibaAbClimate::receive_data_frame(const struct DataFrame *frame) {
 
   const uint8_t received_crc = frame->crc();
   const uint8_t calculated_crc = frame->calculate_crc();
-  if (!frame->is_tu2c() && received_crc != calculated_crc) {
-    // Classic TCC-Link: the XOR CRC is the unit's actual algorithm, so a
-    // mismatch means the frame is corrupt — drop it. HM frames without the
-    // A0:00 wrapper (e.g. sensor replies) use a still-undecoded checksum,
-    // so tolerate the mismatch for them and process anyway.
-    if (!this->is_hm_variant()) {
-      this->record_crc_failure_();
-      // The XOR syndrome helps distinguish a recurring flipped bit from
-      // broader line noise, although it cannot identify the affected byte.
-      ESP_LOGW(TAG, "CRC check failed (received=0x%02X calculated=0x%02X syndrome=0x%02X)",
-               received_crc, calculated_crc, received_crc ^ calculated_crc);
-      log_data_frame("Failed frame", frame);
-      return false;
-    }
+  // Classic frames, on HM buses too, end in this XOR: a mismatch means the
+  // frame is corrupt. Wrapped HM frames passed their CRC-16 check above.
+  if (!frame->is_tu2c() && !frame->hm_crc16_checked() && received_crc != calculated_crc) {
+    this->record_crc_failure_();
+    // The XOR syndrome helps distinguish a recurring flipped bit from
+    // broader line noise, although it cannot identify the affected byte.
+    ESP_LOGW(TAG, "CRC check failed (received=0x%02X calculated=0x%02X syndrome=0x%02X)",
+             received_crc, calculated_crc, received_crc ^ calculated_crc);
+    log_data_frame("Failed frame", frame);
+    return false;
   }
   // >>> Drop our own TX echo frames (remote-labeled, identical bytes)
   if (this->is_own_tx_echo_(frame)) {

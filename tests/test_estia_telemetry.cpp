@@ -2117,7 +2117,7 @@ static void command_retry_checks() {
       unit.handle_pending_command_ack_(&command);
       assert(unit.last_unconfirmed_command_.has_value());
       other = ack; other.raw[other.size() - 1] ^= 1;
-      if (format != FrameFormat::HM) ignored(other, false);
+      ignored(other, false);
 
       // Silent bus: five identical sends total, each with a fresh timeout.
       for (unsigned attempt = 2; attempt <= 5; ++attempt) {
@@ -2280,6 +2280,17 @@ static void hm_classic_layout_checks() {
                    0xEF, 0x00, 0x80, 0x00, 0x2C, 0x00, 0x3F, 0x1F, 0x7C});
     assert(!intake.has_state());
     assert(!unit.sensor_query_outstanding_);
+  }
+
+  // A classic frame with a bad XOR is dropped and counted.
+  {
+    TestEstia unit;
+    hm_unit(unit, 0x00);
+    const auto bad = hm_wire_frame({0x00, 0xFE, 0x10, 0x02, 0x80, 0x8A, 0xE7});
+    const uint32_t crc_failures = unit.crc_failure_count_;
+    assert(!unit.receive_data_frame(&bad));
+    assert(unit.crc_failure_count_ == crc_failures + 1);
+    assert(!unit.last_master_keepalive_ms_.has_value());
   }
 
   // on_data_received listeners see the classic layout.

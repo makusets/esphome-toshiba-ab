@@ -107,9 +107,8 @@ post-RX silence after an arriving keep-alive.
 
 Only the protocol's master keep-alive updates this timing reference. Ordinary
 status, ACKs, remote traffic and keep-alives from other source addresses do not
-move it. Normal, TU2C, ESTIA and A0 packets, and HM packets with the `A0:00` prefix,
-must pass their checksum checks (see the HM section below). Before any keep-alive has been
-observed, the existing startup/quiet-time guards apply. If no new keep-alive
+move it. Packets of every format must pass their checksum checks (see the HM
+section below for HM). Before any keep-alive has been observed, the existing startup/quiet-time guards apply. If no new keep-alive
 arrives, the hold-off ends at six seconds and does not repeat until another
 keep-alive is received. Changing the selected master or frame format also resets it.
 
@@ -153,8 +152,8 @@ So `08,00` becomes `80`, `00,08` becomes `08` and `00,00` becomes `00`. For exam
 
 The two-byte trailer is a CRC-16/MCRF4XX (the same algorithm as `a0`) over the whole frame from
 `A0:00` through the last payload byte, sent high byte first. Frames that fail it are dropped and
-counted as CRC failures. In HM mode, an XOR mismatch on a frame without the `A0:00` prefix is currently
-tolerated.
+counted as CRC failures. Frames without the `A0:00` prefix are checked against their XOR byte, as on any
+classic bus, and are dropped and counted in the same way.
 
 HM buses also carry classic TCC-Link frames, without the `A0:00` prefix, for example from a wall remote
 or an indoor unit's sensor reply. They are not converted and end in the ordinary one-byte XOR checksum.
