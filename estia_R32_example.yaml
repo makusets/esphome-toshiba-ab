@@ -272,6 +272,55 @@ climate:
 ###########################################################################
 
 
+# Optional A0/R32 DN number entities. Only these writable codes are accepted:
+# 0x09, 0x1A, 0x20, 0x21, 0x22, 0x25 and 0x27. DN identifiers are hexadecimal;
+# write 0x20 for DN20 (decimal 20 is DN 0x14). Each entity reads once after boot.
+# Add update_interval to refresh periodically (default never). 0x1A allows
+# 37..65 here, but each write is checked against the unit's fresh range (the
+# model maximum is 55 or 65). 0x22 (-40..20) and 0x27 (-5..5) are signed. Do not
+# use the safety-critical codes 6BC, 6BD or 6D2; configuration rejects them.
+# number:
+#   - platform: toshiba_ab
+#     toshiba_ab_id: toshiba_estia
+#     name: "Estia Heating Flow Upper Limit"
+#     dn: 0x1A
+#     min_value: 37
+#     max_value: 65
+#     step: 1
+#     # update_interval: 30min
+
+# Optional: one-shot DN read/write actions for scripts and HA services. Add
+# these under the existing `api:` key near the top of this file. The write
+# action reports queued/rejected immediately and publishes the final result
+# only after the ACK and a fresh readback. Return 0x20 for DN20, not 20.
+# Only the writable codes 0x09/1A/20/21/22/25/27 are accepted for writes.
+#   actions:
+#     - action: read_dn
+#       variables:
+#         code: int
+#       then:
+#         - toshiba_ab.read_dn:
+#             id: toshiba_estia
+#             code: !lambda 'return code;'
+#             result: estia_dn_result
+#     - action: write_dn
+#       variables:
+#         code: int
+#         value: int
+#       then:
+#         - toshiba_ab.write_dn:
+#             id: toshiba_estia
+#             code: !lambda 'return code;'
+#             value: !lambda 'return value;'
+#             result: estia_dn_result
+#
+# Optional diagnostic result text sensor for the actions above:
+# text_sensor:
+#   - platform: template
+#     name: "Estia DN result"
+#     id: estia_dn_result
+#     entity_category: diagnostic
+
 # Optional: 0-10V demand emulation
 # Uncomment the sections below to emulate the physical 0-10V interface
 # in software. This sends periodic heartbeats as address 0x0041.
