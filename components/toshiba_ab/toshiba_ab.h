@@ -680,17 +680,16 @@ struct DataFrameReader {
         // HM dialect: master broadcasts and remote→master frames arrive
         // with an A0:00 sync delimiter and a 6-byte interlude that
         // embeds the real source/dest at wire offsets 6 and 8. Canonicalise
-        // in place so the rest of the pipeline sees the standard layout
-        // `src dst opcode len opcode2 PAD payload ... crc`. Sensor-reply
-        // frames (e.g. 00:40:1A:...) lack the A0:00 prefix and are passed
-        // through unchanged.
+        // in place so the rest of the pipeline sees the classic layout
+        // `src dst opcode len mode opcode2 payload ... crc`. HM buses also
+        // carry classic frames (no A0:00 prefix), which are passed through
+        // unchanged.
         //
-        // We strip the 6-byte HM wrapper (wire offsets 4..9) and then
-        // inject a single 0x00 padding byte right after opcode2 so the
-        // mode/power, fan/vent, flags and target_temp bytes land at
-        // exactly the same data[] offsets as classic TCC-Link
-        // (STATUS_DATA_*_BYTE constants). Net change to the frame size
-        // is therefore −5 bytes (strip 6 wrapper + insert 1 padding).
+        // HM splits the classic mode byte in two: the source mode at wire
+        // offset 5 and the destination mode at offset 7, combined as
+        // (src_mode << 4) | dst_mode. The 6-byte wrapper (wire offsets
+        // 4..9) is replaced by that one byte, so LEN shrinks by 5 and the
+        // payload lands at the same data[] offsets as in classic TCC-Link.
         //
         // Wrapped frames end in a CRC-16/MCRF4XX (high byte first) over
         // the whole wire frame including A0:00, so validate it before the
@@ -735,13 +734,14 @@ struct DataFrameReader {
     const uint8_t new_src = hm_frame->raw[6];
     const uint8_t new_dst = hm_frame->raw[8];
     const uint8_t new_data_length = hm_frame->data_length - 5;
+    const uint8_t mode = static_cast<uint8_t>((hm_frame->raw[5] << 4) | hm_frame->raw[7]);
     const uint8_t opcode2 = hm_frame->raw[10];
     const uint8_t tail_len = hm_frame->data_length - 7;
     for (uint8_t i = 0; i < tail_len; i++) {
       hm_frame->raw[DATA_OFFSET_FROM_START + 2 + i] = hm_frame->raw[11 + i];
     }
-    hm_frame->raw[DATA_OFFSET_FROM_START + 0] = opcode2;
-    hm_frame->raw[DATA_OFFSET_FROM_START + 1] = 0x00;
+    hm_frame->raw[DATA_OFFSET_FROM_START + 0] = mode;
+    hm_frame->raw[DATA_OFFSET_FROM_START + 1] = opcode2;
     hm_frame->raw[0] = new_src;
     hm_frame->raw[1] = new_dst;
     hm_frame->raw[3] = new_data_length;

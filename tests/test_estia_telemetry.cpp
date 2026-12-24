@@ -2117,7 +2117,7 @@ static void command_retry_checks() {
       unit.handle_pending_command_ack_(&command);
       assert(unit.last_unconfirmed_command_.has_value());
       other = ack; other.raw[other.size() - 1] ^= 1;
-      if (format != FrameFormat::HM) ignored(other, false);
+      ignored(other, false);
 
       // Silent bus: five identical sends total, each with a fresh timeout.
       for (unsigned attempt = 2; attempt <= 5; ++attempt) {
@@ -2170,6 +2170,149 @@ static void command_retry_checks() {
       unit.loop();
       assert(uart.writes.size() == before_ack + 1);
     }
+  }
+}
+
+static void hm_classic_layout_checks() {
+  auto hm_unit = [](TestEstia &unit, uint8_t master) {
+    unit.set_frame_format(FrameFormat::HM);
+    unit.set_master_address(master);
+    unit.boot_millis_ = millis() - INITIAL_FRAME_SEND_BLOCK_MILLIS;
+  };
+  auto receive = [](TestEstia &unit, const std::vector<uint8_t> &wire) {
+    const auto f = hm_wire_frame(wire);
+    assert(unit.receive_data_frame(&f));
+  };
+
+  // Keep-alive: both framings of the ping, from either indoor unit.
+  const std::vector<std::pair<uint8_t, std::vector<uint8_t>>> pings{
+      {0x00, HM_MASTER_PING},
+      {0x03, {0xA0, 0x00, 0x10, 0x07, 0x00, 0x08, 0x03, 0x00, 0xFE, 0x00, 0x8A, 0x68, 0xC9}},
+      {0x00, {0x00, 0xFE, 0x10, 0x02, 0x80, 0x8A, 0xE6}},
+      {0x03, {0x03, 0xFE, 0x10, 0x02, 0x80, 0x8A, 0xE5}}};
+  for (const auto &ping : pings) {
+    TestEstia unit;
+    hm_unit(unit, ping.first);
+    receive(unit, ping.second);
+    assert(unit.last_master_keepalive_ms_.has_value());
+  }
+
+  // A wall head's classic extended status on an HM bus, then the HM form.
+  {
+    TestEstia unit;
+    hm_unit(unit, 0x03);
+    receive(unit, {0x03, 0xFE, 0x58, 0x1C, 0x80, 0x81, 0x35, 0x84, 0x00, 0x00, 0x68, 0x71, 0xE9, 0x00, 0x50, 0x00,
+                   0x00, 0x00, 0x00, 0x00, 0x76, 0x6E, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xB1});
+    assert(unit.mode == climate::CLIMATE_MODE_HEAT);
+    near(unit.target_temperature, 17.0f);
+    near(unit.current_temperature, 21.5f);
+  }
+  {
+    TestEstia unit;
+    hm_unit(unit, 0x00);
+    receive(unit, {0xA0, 0x00, 0x58, 0x21, 0x00, 0x08, 0x00, 0x00, 0xFE, 0x00, 0x81, 0x35, 0x44, 0x00,
+                   0x00, 0x6A, 0x71, 0xE9, 0x00, 0x55, 0x55, 0x40, 0x00, 0x00, 0x00, 0x76, 0x6E, 0x55,
+                   0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x0A, 0x05});
+    assert(unit.mode == climate::CLIMATE_MODE_HEAT);
+    near(unit.target_temperature, 18.0f);
+    near(unit.current_temperature, 21.5f);
+  }
+
+  // Announce reply captured on a wall head (0D 08 03, then FE filler) versus the
+  // captured busy refusal A3 00 0D.
+  {
+    TestEstia unit;
+    hm_unit(unit, 0x00);
+    receive(unit, {0xA0, 0x00, 0x18, 0x09, 0x00, 0x08, 0x00, 0x00, 0x40, 0x00, 0xA3, 0x00, 0x0D, 0x1C, 0x3F});
+    assert(!unit.announce_ack_received_);
+  }
+  {
+    TestEstia unit;
+    hm_unit(unit, 0x03);
+    std::vector<uint8_t> reply{0xA0, 0x00, 0x18, 0x27, 0x00, 0x08, 0x03, 0x00, 0x40, 0x00, 0x0D, 0x08, 0x03};
+    reply.insert(reply.end(), 30, 0xFE);
+    reply.push_back(0x87);
+    reply.push_back(0x21);
+    receive(unit, reply);
+    assert(unit.announce_ack_received_);
+  }
+
+  // A remote's status query is a remote ping: listed, and followed by an
+  // automatic master address.
+  {
+    TestEstia unit;
+    hm_unit(unit, 0x03);
+    unit.master_address_auto_ = true;
+    unit.set_remote_address(0x41);
+    unit.boot_millis_ = millis();  // Within the discovery period.
+    receive(unit, {0xA0, 0x00, 0x15, 0x0C, 0x00, 0x00, 0x40, 0x08, 0x00,
+                   0x00, 0x0C, 0x81, 0x00, 0x00, 0x48, 0x00, 0x49, 0xE8});
+    assert(unit.discovered_remotes_.test(0x40));
+    assert(unit.master_address_ == 0x00);
+  }
+
+  // A remote's 55 .. 49 is a remote error report; it resets only on request.
+  for (bool autoreset : {false, true}) {
+    TestEstia unit;
+    hm_unit(unit, 0x00);
+    unit.set_remote_address(0x41);
+    unit.set_autoreset_errors(autoreset);
+    unit.announce_ack_received_ = true;  // Otherwise commands are held back.
+    receive(unit, {0xA0, 0x00, 0x55, 0x07, 0x00, 0x00, 0x40, 0x08, 0x00, 0x00, 0x49, 0x8C, 0x64});
+    assert(unit.remote_error_active_);
+    assert(unit.write_queue_.empty() == !autoreset);
+    // The same remote's temperature report clears the error again.
+    receive(unit, {0xA0, 0x00, 0x55, 0x0B, 0x00, 0x00, 0x40, 0x08, 0x00,
+                   0x00, 0x81, 0x01, 0x70, 0x00, 0x00, 0xC0, 0xE9});
+    assert(!unit.remote_error_active_);
+  }
+
+  // HM sensor replies keep an extra 00: they match no reply layout, so nothing
+  // is published and the query guard is released by the unknown-layout path.
+  {
+    TestEstia unit;
+    hm_unit(unit, 0x00);
+    sensor::Sensor intake;
+    unit.intake_air_temperature_sensor_ = &intake;
+    unit.sensor_query_outstanding_ = true;
+    unit.last_sensor_query_id_ = 0x02;
+    receive(unit, {0xA0, 0x00, 0x1A, 0x0D, 0x00, 0x08, 0x00, 0x00, 0x41, 0x00,
+                   0xEF, 0x00, 0x80, 0x00, 0x2C, 0x00, 0x3F, 0x1F, 0x7C});
+    assert(!intake.has_state());
+    assert(!unit.sensor_query_outstanding_);
+  }
+
+  // A classic frame with a bad XOR is dropped and counted.
+  {
+    TestEstia unit;
+    hm_unit(unit, 0x00);
+    const auto bad = hm_wire_frame({0x00, 0xFE, 0x10, 0x02, 0x80, 0x8A, 0xE7});
+    const uint32_t crc_failures = unit.crc_failure_count_;
+    assert(!unit.receive_data_frame(&bad));
+    assert(unit.crc_failure_count_ == crc_failures + 1);
+    assert(!unit.last_master_keepalive_ms_.has_value());
+  }
+
+  // on_data_received listeners see the classic layout.
+  {
+    TestEstia unit;
+    hm_unit(unit, 0x00);
+    std::vector<uint8_t> seen;
+    unit.add_on_data_received_callback([&](const DataFrame *f) { seen = f->get_data(); });
+    receive(unit, HM_MASTER_PING);
+    assert((seen == std::vector<uint8_t>{0x00, 0xFE, 0x10, 0x02, 0x80, 0x8A, 0xE6}));
+  }
+
+  // Auto-detection converts the frame it detects HM from.
+  {
+    TestEstia unit;
+    RecordingUart uart;
+    unit.set_uart_parent(&uart);
+    uart.rx = HM_MASTER_PING;
+    unit.can_read_packet = true;
+    for (int i = 0; i < 20; i++) unit.loop();
+    assert(unit.data_reader.frame_format() == FrameFormat::HM);
+    assert(unit.last_master_keepalive_ms_.has_value());
   }
 }
 
@@ -2397,6 +2540,7 @@ int main() {
   tu2c_fan_level_checks();
   read_only_transmission_checks();
   command_retry_checks();
+  hm_classic_layout_checks();
   TestEstia unit;
   unit.set_frame_format(FrameFormat::A0);
   ToshibaAbEstiaZoneClimate z1(&unit), z2(&unit, 2);
