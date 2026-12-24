@@ -30,6 +30,9 @@ boundary, late/missing keep-alives, clock rollover and timestamp zero, source an
 checksum rejection (HM via its wire CRC-16 trailer), independent status traffic,
 queued/raw frames, sensor-query deferral, command retries and post-RX silence.
 
+Command ACK checks send a `0x11` command through the queue and confirm that both
+the two-byte `80 A1` and four-byte `80 A1 00 4C` replies complete it.
+
 ## Estia R32 telemetry
 
 Generate a host source tree and run the integration checks with ESPHome 2026.9.1

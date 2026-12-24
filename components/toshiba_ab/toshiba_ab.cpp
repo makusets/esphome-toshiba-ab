@@ -373,11 +373,13 @@ bool ToshibaAbClimate::is_ack_for_pending_command_(const DataFrame *frame) const
     return false;
   }
 
-  if (frame->opcode1 != OPCODE_ACK || frame->data_length != 2) {
+  if (frame->opcode1 != OPCODE_ACK || (frame->data_length != 2 && frame->data_length != 4) ||
+      frame->data[0] != this->command_mode_write_ || frame->data[1] != OPCODE2_PARAM_ACK) {
     return false;
   }
-
-  return frame->data[0] == this->command_mode_write_ && frame->data[1] == OPCODE2_PARAM_ACK;
+  // Some units, e.g. the u-series, ACK with four bytes and echo the command's
+  // opcode2 in the last one: 80 A1 00 4C.
+  return frame->data_length == 2 || frame->data[3] == pending.data[1];
 }
 
 bool ToshibaAbClimate::is_tu2c_command_ack_frame_(const DataFrame *frame) const {

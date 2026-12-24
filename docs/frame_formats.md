@@ -72,6 +72,9 @@ with a single-bit error somewhere in the frame (the XOR checksum cannot identify
 which byte); a stable syndrome suggests a repeatable bit error, while changing
 syndromes suggest broader signal-integrity or sampling problems.
 
+A command is acknowledged by an `0x18` frame with data `80 A1`. Some units send
+four bytes instead, echoing the command's `OPCODE2` in the last one (`80 A1 00 4C`).
+
 ### Auto-detection
 
 Yes. When `frame_format: auto` is used, the reader initially parses frames as

@@ -1543,6 +1543,48 @@ static void master_keepalive_silence_checks() {
   }
 }
 
+// Some units ACK with four bytes and echo the command's opcode2 in the last one.
+static void four_byte_command_ack_checks() {
+  const std::vector<uint8_t> command{0x40, 0x03, 0x11, 0x0B, 0x08, 0x4C, 0x09, 0x2A,
+                                     0x6A, 0x00, 0x55, 0x55, 0x00, 0x00, 0x00, 0x54};
+  const std::vector<std::pair<std::vector<uint8_t>, bool>> replies{
+      {{0x03, 0x40, 0x18, 0x04, 0x80, 0xA1, 0x00, 0x4C, 0x32}, true},
+      {{0x03, 0x40, 0x18, 0x02, 0x80, 0xA1, 0x78}, true},
+      {{0x03, 0x40, 0x18, 0x04, 0x80, 0xA1, 0x00, 0x41, 0x3F}, false},  // Different opcode2.
+      {{0x03, 0x40, 0x18, 0x04, 0x80, 0xA2, 0x00, 0x4C, 0x31}, false},  // Not an ACK.
+      {{0x03, 0x41, 0x18, 0x04, 0x80, 0xA1, 0x00, 0x4C, 0x33}, false}};  // Another remote.
+  for (const auto &reply : replies) {
+    RecordingUart uart;
+    TestEstia unit;
+    unit.set_uart_parent(&uart);
+    unit.set_frame_format(FrameFormat::HM);
+    unit.set_master_address(0x03);
+    unit.set_remote_address(0x40);
+    unit.set_autonomous(false);
+    unit.boot_millis_ = millis() - INITIAL_FRAME_SEND_BLOCK_MILLIS;
+    auto quiet = [&]() {
+      unit.last_received_frame_millis_ = millis() - 1000;
+      unit.last_sent_frame_millis_ = millis() - 1000;
+    };
+    quiet();
+    assert(unit.enqueue_command_(hm_wire_frame(command)));
+    unit.loop();
+    assert(unit.last_unconfirmed_command_.has_value() && unit.last_unconfirmed_command_attempts_ == 1);
+    assert(uart.writes.size() == 1 && uart.writes.back() == command);
+
+    const auto ack = hm_wire_frame(reply.first);
+    assert(unit.receive_data_frame(&ack));
+    assert(unit.last_unconfirmed_command_.has_value() == !reply.second);
+    if (reply.second) {
+      // No resend once the ACK timeout would have passed.
+      quiet();
+      unit.last_unconfirmed_command_sent_ms_ = millis() - 1000;
+      unit.loop();
+      assert(uart.writes.size() == 1);
+    }
+  }
+}
+
 static void a0_restored_slider_checks() {
   uint32_t preference_key = 0x29100001;
   for (float saved : {6.0f, 0.0f, NAN, 16.0f}) {
@@ -2519,6 +2561,7 @@ int main() {
   a0_restored_slider_checks();
   a0_demand_startup_checks();
   master_keepalive_silence_checks();
+  four_byte_command_ack_checks();
   first_gen_fault_refresh_checks();
   first_gen_fault_checks();
   first_gen_cooling_setpoint_checks();
