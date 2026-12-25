@@ -93,6 +93,21 @@ feedback.
 The water-pump status bit can remain set during circulation after heating/cooling
 is disabled. The heating/cooling compressor bit applies in both Heat and Cool.
 
+### Backup heater command during defrost/recovery
+
+`raw[8] bit0` is the hydrobox controller's backup-heating-resistor **command** flag,
+not a measurement of heater current. Per the Toshiba Series 5 Hydro Unit Installation
+Manual, function (30) *Backup heater energization control during defrosting* (Hydro FC
+`B9`, default `β = 0 K`) commands the internal backup heater ON during defrost when
+`THO` drops about 2 K below `TSC_F - β`, and holds it through recovery until the water
+temperature recovers. The flag therefore also asserts when the backup-heater circuit is
+off, unmetered or tripped, and it stays `0` through defrosts that do not call the
+heater. Do not use it as a defrost indicator.
+
+The `0xF0`-`0xF7` accumulation counters are in **100-hour units** (raw `6` = 600 h),
+not 1/100 h. On a first-generation unit the microcomputer counter increased by 16 raw
+units over ~1,599 h (8 October → 13 December), i.e. one unit per 100 h.
+
 Byte 7 masks `0x20` (Night Setback) and `0x80` (Antibacteria) report retained
 programme settings that can remain enabled between operating periods. The
 Night Setback icon needs heating/cooling selected; the Antibacteria icon needs
