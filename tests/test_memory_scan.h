@@ -157,7 +157,7 @@ static void memory_answer_checks() {
         switch (r.at) {
           case 0x0110: return n == 1;                                             // lost once
           case 0x0120: return true;                                               // lost
-          case 0x0130: if (n == 1) unit.answer(r, 6500); return true;             // late: taken for the retry
+          case 0x0130: if (n == 2) unit.answer(r, 60); return true;               // the first's answer, late
           case 0x0140: if (n == 1) unit.refuse(r, 0xA3); return n == 1;           // busy once
           case 0x0150: unit.refuse(r, 0xA3); return true;                         // busy
           case 0x0160: unit.refuse(r, 0xA2); return true;                         // refused
@@ -165,7 +165,7 @@ static void memory_answer_checks() {
           case 0x0180: other(0x0180, 8, board.board_address); return false;       // another length first
           case 0x0190: other(0x0190, 16, 0x42); return false;                     // the wired remote's first
           case 0x01A0: other(0x01A0, 16, 0x42); return true;                      // only the wired remote's
-          case 0x01B0: if (n == 1) unit.refuse(r, 0xA2, 6500); return true;       // refused, late
+          case 0x01B0: if (n == 2) unit.refuse(r, 0xA2, 60); return true;         // the first's refusal, late
           default: return false;
         }
       };
