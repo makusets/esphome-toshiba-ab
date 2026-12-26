@@ -5280,7 +5280,11 @@ bool ToshibaAbClimate::send_raw_frame_from_text(const std::string &frame_text) {
     payload += buf;
   }
 
-  if (!this->enqueue_raw_frame_(raw_frame)) return false;
+  const bool queued = this->enqueue_raw_frame_(raw_frame);
+#ifdef USE_TOSHIBA_AB_MONITOR_SCAN
+  this->raw_frame_from_yaml_(queued, payload.c_str());
+#endif
+  if (!queued) return false;
   ESP_LOGI(TAG, "Queue raw frame from HA: %s", payload.c_str());
   return true;
 }

@@ -164,6 +164,21 @@ __attribute__((noinline)) static void log_scan_other(uint8_t code, uint32_t ms, 
     SCAN_LOGI("SCAN code=0x%02X result=other ms=%" PRIu32 " frame=%s", code, ms, hex);
 }
 
+void ToshibaAbClimate::raw_frame_from_yaml_(bool queued, const char *frame) {
+  this->raw_frame_ms_ = scan_millis();
+  this->raw_frame_seen_ = true;
+  if (queued || !this->scan_.active)
+    return;
+  ESP_LOGW(TAG, "Raw frame dropped, a scan is running: %s", frame);
+  SCAN_CAPTURE("Raw frame dropped, a scan is running: %s", frame);
+}
+
+bool ToshibaAbClimate::raw_frame_recent_() {
+  if (this->raw_frame_seen_ && scan_millis() - this->raw_frame_ms_ >= SCAN_AFTER_RAW_MS)
+    this->raw_frame_seen_ = false;  // so that the clock coming round does not count
+  return this->raw_frame_seen_;
+}
+
 bool ToshibaAbClimate::scan_fault_() const {
   return this->hm_check_code_ > 0 || this->remote_error_active_.value_or(false);
 }
@@ -175,10 +190,12 @@ bool ToshibaAbClimate::scan_not_registered_() const {
 
 // Why a scan cannot start now, or nullptr. A list scan waits for a command or a
 // power restore instead of refusing, but not for a fault.
-const char *ToshibaAbClimate::scan_refusal_(ScanKind kind) const {
+const char *ToshibaAbClimate::scan_refusal_(ScanKind kind) {
   const FrameFormat format = this->data_reader.frame_format();
   if (this->scan_.active)
     return "a scan is already running";
+  if (this->raw_frame_recent_())
+    return "raw frame sent under 10 s ago";
   if (this->read_only_)
     return "read-only mode is on";
   if (format != FrameFormat::NORMAL && format != FrameFormat::HM)
@@ -584,12 +601,23 @@ __attribute__((noinline)) void ToshibaAbClimate::snapshot_tick_(uint32_t now) {
   if (!this->hourly_on_) {
     this->hourly_on_ = true;
     this->hourly_first_ = true;
+    this->hourly_held_ = false;
   }
   if (this->hourly_first_ ? now - this->boot_millis_ < SNAPSHOT_FIRST_AFTER_BOOT_MS
-                            : now - this->snapshot_turn_ms_ < this->snapshot_interval_ms_)
+                            : now - this->snapshot_turn_ms_ <
+                                  (this->hourly_held_ ? SNAPSHOT_HELD_RETRY_MS : this->snapshot_interval_ms_))
     return;
   this->hourly_first_ = false;
   this->snapshot_turn_ms_ = now;
+  // A scan, here or a DN scan from YAML, only puts the turn off.
+  if (this->scan_.active || this->raw_frame_recent_()) {
+    if (!this->hourly_held_)
+      LIST_LOGI("snapshot every hour: waiting, %s; trying every minute",
+                this->scan_.active ? "a scan is running" : "raw frames are being sent");
+    this->hourly_held_ = true;
+    return;
+  }
+  this->hourly_held_ = false;
   const char *why = this->scan_refusal_(ScanKind::SNAPSHOT);
   if (why != nullptr) {
     LIST_LOGI("snapshot every hour: turn skipped, %s", why);

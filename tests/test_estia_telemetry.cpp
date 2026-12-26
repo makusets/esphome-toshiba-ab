@@ -6865,6 +6865,7 @@ int main() {
   bus_sim::watch_checks();
   bus_sim::snapshot_checks();
   bus_sim::scan_pause_all_checks();
+  bus_sim::dn_scan_checks();
   // What the board does is the same whichever framing it transmits in.
   test_hm_transmit_framing = true;
   hm_registration_checks();

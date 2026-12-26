@@ -277,3 +277,97 @@ static void scan_pause_all_checks() {
 }
 
 }  // namespace bus_sim
+
+namespace bus_sim {
+
+static std::string raw_text(const std::vector<uint8_t> &bytes) {
+  std::string out;
+  char one[4];
+  for (const uint8_t b : bytes) {
+    std::snprintf(one, sizeof(one), out.empty() ? "%02X" : ":%02X", b);
+    out += one;
+  }
+  return out;
+}
+
+// A DN read as YAML sends it (send_raw_frame); the simulated unit leaves it.
+static std::vector<uint8_t> dn_question(uint8_t n) { return classic(0x40, 0x00, 0x15, {0x08, 0xDD, n}); }
+
+static size_t written(const Board &board, const std::vector<uint8_t> &frame) {
+  size_t n = 0;
+  for (const auto &s : board.sent) n += s.wire == frame;
+  return n;
+}
+
+static void dn_scan_checks() {
+  const std::string started = "[e8_scan] start snapshot scan: heap 0 free, 0 largest block";
+  const std::string waiting = "[e8_scan] snapshot every hour: waiting, raw frames are being sent; trying every minute";
+  // 210 DN questions 2 s apart, with the hourly snapshot due in the middle.
+  {
+    Board board(0x00, 0x40);
+    SnapshotSetup snapshot(board, SHORT_LIST);
+    for (unsigned n = 0; n < 210; ++n)
+      board.at(1000 + n * 2000, [&board, n]() { assert(board.send_raw_frame_from_text(raw_text(dn_question(n)))); });
+    board.at(200000, [&snapshot]() { flip(snapshot.sw, true); });
+    board.run(420000);
+    for (unsigned n = 0; n < 210; ++n) assert(written(board, dn_question(n)) == 1);
+    assert(board.lines(started) == 0 && board.lines(waiting) == 1 && !board.has("turn skipped"));
+    // It starts within a minute of the last question, once 10 s have passed.
+    board.run(71000);
+    assert(board.lines(started) == 1 && board.lines(waiting) == 1);
+    board.run(30000);
+    assert(board.scan_.end == 1 && board.has(end_line(10, 10, 0, 0, 0, "complete")));
+    // The next turn is an hour after that one.
+    board.run(3400000);
+    assert(board.lines(started) == 1);
+    board.run(200000);
+    assert(board.lines(started) == 2);
+  }
+  // A turn that falls due during a scan waits for it too.
+  {
+    Board board;
+    SnapshotSetup snapshot(board, SHORT_LIST);
+    board.start_e8_scan(ReadSource::E8);
+    flip(snapshot.sw, true);
+    board.run(200000);
+    assert(board.scan_.active && board.lines(started) == 0);
+    assert(board.lines("[e8_scan] snapshot every hour: waiting, a scan is running; trying every minute") == 1);
+    board.run(300000);
+    assert(board.lines(started) == 1);
+  }
+  // A DN question during a snapshot is dropped and says so; the board's own
+  // announce does not hold a scan up.
+  {
+    Board board(0x00, 0x40);
+    SnapshotSetup snapshot(board, SHORT_LIST);
+    text_sensor::TextSensor progress;
+    std::vector<std::string> states;
+    progress.add_on_state_callback([&](const std::string &s) { states.push_back(s); });
+    board.set_monitor_scan_progress(&progress);
+    board.run(1000);
+    board.remote_announce();
+    board.start_snapshot();
+    assert(board.scan_.active);
+    board.run(1000);
+    assert(!board.send_raw_frame_from_text(raw_text(dn_question(1))));
+    assert(board.has("Raw frame dropped, a scan is running: " + raw_text(dn_question(1)) + "\n"));
+    board.run(8000);
+    assert(!board.scan_.active && board.scan_.end == 1 && written(board, dn_question(1)) == 0);
+    // Within 10 s of it, a button press is refused: it may be a DN scan.
+    for (const Which which : {Which::MONITOR, Which::E8}) {
+      start(board, which);
+      assert(!board.scan_.active && board.scan_.end == 3);
+    }
+    board.start_snapshot();
+    assert(!board.scan_.active && board.has("snapshot scan not started: raw frame sent under 10 s ago\n"));
+    assert(board.has("SCAN refused: raw frame sent under 10 s ago"));
+    board.run(100);
+    assert(states.back() == "refused: raw frame sent under 10 s ago");
+    board.run(5000);
+    board.start_snapshot();
+    assert(board.scan_.active);
+  }
+  std::cout << "DN scan checks passed\n";
+}
+
+}  // namespace bus_sim

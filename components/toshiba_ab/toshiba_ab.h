@@ -2116,9 +2116,16 @@ class ToshibaAbClimate : public Component, public uart::UARTDevice, public clima
 #endif
   }
   text_sensor::TextSensor *scan_progress_{nullptr};
+  // send_raw_frame from YAML: a DN scan asks this way, so no scan or snapshot
+  // starts within SCAN_AFTER_RAW_MS of the last one.
+  static constexpr uint32_t SCAN_AFTER_RAW_MS = 10000;
+  uint32_t raw_frame_ms_{0};
+  bool raw_frame_seen_{false};
+  bool raw_frame_recent_();
+  void raw_frame_from_yaml_(bool queued, const char *frame);
   bool scan_fault_() const;
   bool scan_not_registered_() const;
-  const char *scan_refusal_(ScanKind kind) const;
+  const char *scan_refusal_(ScanKind kind);
   void start_scan_(ScanKind kind);
   bool scan_load_(uint16_t index);
   bool monitor_scan_tick_(uint32_t now, bool bus_can_send, bool rx_pending = false);
@@ -2139,8 +2146,10 @@ class ToshibaAbClimate : public Component, public uart::UARTDevice, public clima
   uint32_t snapshot_interval_ms_{3600000};
   uint32_t snapshot_quiet_ms_{500};
   uint32_t snapshot_turn_ms_{0};
+  static constexpr uint32_t SNAPSHOT_HELD_RETRY_MS = 60000;
   bool hourly_on_{false};
   bool hourly_first_{false};
+  bool hourly_held_{false};  // this turn waits for a scan or a DN scan to end
   void snapshot_tick_(uint32_t now);
 #endif
 #ifdef TOSHIBA_AB_QUIET_SEND
