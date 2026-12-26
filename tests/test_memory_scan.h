@@ -352,7 +352,58 @@ static void memory_time_checks() {
       }
 }
 
+// What a full scan run from YAML needs: did it start, is one running, and how
+// the last one ended.
+static void scan_result_checks() {
+  Board board;
+  MemoryUnit unit(board);
+  SnapshotSetup snapshot(board, SHORT_LIST);
+  const auto is = [&](ScanEnd end, const std::string &why = "") {
+    assert(board.scan_end() == end && board.scan_end_reason() == why && board.scan_running() == (end == ScanEnd::RUNNING));
+  };
+  board.run(1000);
+  is(ScanEnd::NONE);
+  board.set_monitor_scan_range(0, 3);
+  for (int which = 0; which < 5; ++which) {
+    const auto begin = [&]() {
+      return which == 0   ? board.start_monitor_scan()
+             : which == 1 ? board.start_e8_scan(ReadSource::E8)
+             : which == 2 ? board.start_e8_scan(ReadSource::OUTDOOR_E8)
+             : which == 3 ? board.start_memory_scan(false, 0, 0x3F)
+                          : board.start_snapshot();
+    };
+    assert(begin());
+    is(ScanEnd::RUNNING);
+    // A second start is refused and leaves the running one's state.
+    assert(!begin());
+    is(ScanEnd::RUNNING);
+    while (board.scan_running()) board.step();
+    is(ScanEnd::COMPLETE);
+    assert(begin());
+    board.run(1000);
+    board.stop_monitor_scan();
+    is(ScanEnd::STOPPED);
+    board.run(5000);
+    board.set_read_only(true);
+    assert(!begin());
+    is(ScanEnd::REFUSED, "read-only mode is on");
+    board.set_read_only(false);
+    board.run(5000);
+    assert(begin());
+    board.run(1000);
+    board.set_read_only(true);
+    board.run(100);
+    is(ScanEnd::ENDED_EARLY, "read-only mode");
+    board.set_read_only(false);
+    board.run(5000);
+  }
+  assert(!board.start_memory_scan(false, 2, 1));
+  is(ScanEnd::REFUSED, "start is above end");
+  std::cout << "Scan result checks passed\n";
+}
+
 static void memory_checks() {
+  scan_result_checks();
   memory_wire_checks();
   memory_range_checks();
   memory_size_checks();

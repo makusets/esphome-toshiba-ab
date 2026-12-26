@@ -308,6 +308,8 @@ inline const char *read_source_log_name(ReadSource source) {
 #ifdef USE_TOSHIBA_AB_MONITOR_SCAN
 // What the scan engine is running.
 enum class ScanKind : uint8_t { MONITOR, E8, OUTDOOR_E8, SNAPSHOT, MEMORY };
+// How the last scan or snapshot ended, for lambdas.
+enum class ScanEnd : uint8_t { NONE, RUNNING, COMPLETE, STOPPED, REFUSED, ENDED_EARLY };
 #endif
 
 #ifdef TOSHIBA_AB_READ_LINES
@@ -1736,10 +1738,17 @@ class ToshibaAbClimate : public Component, public uart::UARTDevice, public clima
     scan_.reply_timeout_ms = reply_timeout_ms;
     scan_.spacing_ms = spacing_ms;
   }
-  void start_monitor_scan();
+  // Each start function says whether the scan started.
+  bool start_monitor_scan();
   void stop_monitor_scan();
   // Every number 00 to FE of indoor or outdoor E8.
-  void start_e8_scan(ReadSource source);
+  bool start_e8_scan(ReadSource source);
+  // A scan or snapshot is running, a max_pause break included.
+  bool scan_running() const { return this->scan_.active; }
+  // How the last one ended; scan_end_reason() says why it was refused or ended
+  // early ("" otherwise). A start refused because one is running changes neither.
+  ScanEnd scan_end() const;
+  const char *scan_end_reason() const;
 #ifdef USE_TOSHIBA_AB_MEMORY_SCAN
   // memory_scan: every address from first to last of the indoor or outdoor
   // unit, several at a time. False when it did not start.
@@ -1762,7 +1771,7 @@ class ToshibaAbClimate : public Component, public uart::UARTDevice, public clima
   void add_snapshot(ReadSource source, uint8_t number) {
     snapshot_lists_[static_cast<uint8_t>(source)].push_back(number);
   }
-  void start_snapshot();
+  bool start_snapshot();
 #endif
 #ifdef USE_TOSHIBA_AB_WATCH
   // watch: numbers asked through the read queue while the switch is on.
@@ -2155,7 +2164,7 @@ class ToshibaAbClimate : public Component, public uart::UARTDevice, public clima
   bool scan_fault_() const;
   bool scan_not_registered_() const;
   const char *scan_refusal_(ScanKind kind);
-  void start_scan_(ScanKind kind);
+  bool start_scan_(ScanKind kind);
   bool scan_load_(uint16_t index);
   bool monitor_scan_tick_(uint32_t now, bool bus_can_send, bool rx_pending = false);
   void monitor_scan_reply_(const DataFrame *frame);

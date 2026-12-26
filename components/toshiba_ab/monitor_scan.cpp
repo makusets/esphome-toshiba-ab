@@ -18,6 +18,7 @@
 
 #include <cinttypes>
 #include <cstdio>
+#include <cstring>
 
 #ifdef USE_ESP8266
 #include <Esp.h>
@@ -253,7 +254,7 @@ bool ToshibaAbClimate::scan_load_(uint16_t index) {
   return true;
 }
 
-void ToshibaAbClimate::start_scan_(ScanKind kind) {
+bool ToshibaAbClimate::start_scan_(ScanKind kind) {
   MonitorScan &s = this->scan_;
   const char *why = this->scan_refusal_(kind);
   if (why != nullptr) {
@@ -266,7 +267,7 @@ void ToshibaAbClimate::start_scan_(ScanKind kind) {
       s.abort_reason = why;
       s.dirty = true;
     }
-    return;
+    return false;
   }
   const uint32_t now = scan_millis();
   s.ta_age_ms = this->intake_air_age_ms_();  // before s.active: the real age
@@ -296,7 +297,7 @@ void ToshibaAbClimate::start_scan_(ScanKind kind) {
     this->pending_count_ = 0;
     SCAN_LOGI("SCAN start first=0x%02X last=0x%02X reply_timeout=%" PRIu32 "ms spacing=%" PRIu32 "ms", s.first,
               s.last, s.reply_timeout_ms, s.spacing_ms);
-    return;
+    return true;
   }
   // A list scan leaves the queue as it is, and starts once a question that is
   // already out has been answered or given up.
@@ -323,6 +324,7 @@ void ToshibaAbClimate::start_scan_(ScanKind kind) {
 #endif
     LIST_LOGI("start %s: heap %u free, %u largest block", scan_name(kind, s.source), free_bytes, largest);
   this->scan_log_state_("start");
+  return true;
 }
 
 __attribute__((noinline)) void ToshibaAbClimate::scan_log_state_(const char *when) {
@@ -331,10 +333,10 @@ __attribute__((noinline)) void ToshibaAbClimate::scan_log_state_(const char *whe
             this->current_temperature);
 }
 
-void ToshibaAbClimate::start_monitor_scan() { this->start_scan_(ScanKind::MONITOR); }
+bool ToshibaAbClimate::start_monitor_scan() { return this->start_scan_(ScanKind::MONITOR); }
 
-void ToshibaAbClimate::start_e8_scan(ReadSource source) {
-  this->start_scan_(source == ReadSource::OUTDOOR_E8 ? ScanKind::OUTDOOR_E8 : ScanKind::E8);
+bool ToshibaAbClimate::start_e8_scan(ReadSource source) {
+  return this->start_scan_(source == ReadSource::OUTDOOR_E8 ? ScanKind::OUTDOOR_E8 : ScanKind::E8);
 }
 
 #ifdef USE_TOSHIBA_AB_MEMORY_SCAN
@@ -354,8 +356,7 @@ bool ToshibaAbClimate::start_memory_scan(bool outdoor, uint16_t first, uint16_t 
   s.source = source;
   s.memory_first = first;
   s.memory_last = last;
-  this->start_scan_(ScanKind::MEMORY);
-  return s.active;
+  return this->start_scan_(ScanKind::MEMORY);
 }
 
 // From start_scan_(): the size is found before the first address is read.
@@ -521,6 +522,27 @@ __attribute__((noinline)) void ToshibaAbClimate::memory_result_(ReadStatus statu
   }
 }
 #endif
+
+ScanEnd ToshibaAbClimate::scan_end() const {
+  const MonitorScan &s = this->scan_;
+  if (s.active)
+    return ScanEnd::RUNNING;
+  switch (s.end) {
+    case 1:
+      return ScanEnd::COMPLETE;
+    case 2:
+      return std::strcmp(s.abort_reason, "stopped") == 0 ? ScanEnd::STOPPED : ScanEnd::ENDED_EARLY;
+    case 3:
+      return ScanEnd::REFUSED;
+    default:
+      return ScanEnd::NONE;
+  }
+}
+
+const char *ToshibaAbClimate::scan_end_reason() const {
+  const ScanEnd end = this->scan_end();
+  return end == ScanEnd::REFUSED || end == ScanEnd::ENDED_EARLY ? this->scan_.abort_reason : "";
+}
 
 void ToshibaAbClimate::stop_monitor_scan() {
   if (!this->scan_.active) {
@@ -848,7 +870,7 @@ __attribute__((noinline)) void ToshibaAbClimate::snapshot_tick_(uint32_t now) {
   this->start_snapshot();
 }
 
-void ToshibaAbClimate::start_snapshot() { this->start_scan_(ScanKind::SNAPSHOT); }
+bool ToshibaAbClimate::start_snapshot() { return this->start_scan_(ScanKind::SNAPSHOT); }
 #endif
 
 #ifdef USE_TOSHIBA_AB_SCAN_PAUSE
