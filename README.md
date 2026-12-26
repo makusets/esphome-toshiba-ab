@@ -575,7 +575,8 @@ climate:
       progress: Monitor Scan Progress
 ```
 
-While a scan runs, regular polling is paused and raw frames are dropped, with a warning. Commands, `report_sensor_temp`
+While a scan runs, regular polling is paused and raw frames are dropped, with a warning. Commands (climate, function
+switches, the night operation re-send and the setpoint limit correction), `report_sensor_temp`
 frames, the room temperature report and the keep-alive still go out, ahead of the next scan query:
 without the report a u-series head raises E03 after about three minutes. TA can't be polled during a
 scan, so the report keeps using the last reading from before it. Scan replies are not published to any sensor and do not

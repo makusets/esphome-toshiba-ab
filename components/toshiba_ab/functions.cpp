@@ -67,13 +67,6 @@ void ToshibaAbClimate::write_function(uint8_t index, bool on) {
     revert();
     return;
   }
-#ifdef USE_TOSHIBA_AB_MONITOR_SCAN
-  if (this->scan_.active) {
-    ESP_LOGW(TAG, "Monitor scan running, command not sent");
-    revert();
-    return;
-  }
-#endif
   if (this->setting_guard_active_() && this->setting_guard_applies_()) {
     ESP_LOGW(TAG, "Setting mode active, command not sent");
     revert();
@@ -233,10 +226,6 @@ void ToshibaAbClimate::functions_tick_(uint32_t now) {
     return;
   if (now - this->night_on_ms_ < this->night_resend_ms_)
     return;
-#ifdef USE_TOSHIBA_AB_MONITOR_SCAN
-  if (this->scan_.active)
-    return;  // retried at the next tick
-#endif
   if (this->setting_guard_active_() && this->setting_guard_applies_())
     return;  // retried at the next tick
   const size_t queued = this->write_queue_.size();

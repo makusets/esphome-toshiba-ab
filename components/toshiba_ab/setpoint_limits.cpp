@@ -58,7 +58,7 @@ bool ToshibaAbClimate::clamp_setpoint_(uint8_t power, uint8_t mode, float *targe
 // enforce_setpoint_limits_on_status: one correction when the unit reports a
 // setpoint outside the limits (set by another remote), at most one a minute,
 // only after the status has been unchanged for 10 s, and never while the
-// setting-mode guard, a monitor scan or read-only is active.
+// setting-mode guard or read-only is active.
 void ToshibaAbClimate::limits_tick_(uint32_t now) {
   if (!this->enforce_limits_on_status_)
     return;
@@ -81,10 +81,6 @@ void ToshibaAbClimate::limits_tick_(uint32_t now) {
   if (this->read_only_ || (this->setting_guard_active_() && this->setting_guard_applies_()) ||
       this->last_unconfirmed_command_.has_value() || !this->write_queue_.empty())
     return;
-#ifdef USE_TOSHIBA_AB_MONITOR_SCAN
-  if (this->scan_.active)
-    return;
-#endif
   float limited = s.target_temp;
   const char *which = nullptr;
   if (!this->clamp_setpoint_(s.power, s.mode, &limited, &which))

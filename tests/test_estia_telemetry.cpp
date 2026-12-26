@@ -5633,7 +5633,7 @@ static void setpoint_limit_checks() {
     assert(u.write_queue_.empty());
   }
   {
-    // Never while the guard, a scan or read-only is active.
+    // Never while the guard or read-only is active; a scan doesn't hold it.
     TestEstia u;
     setup(u, 1, MODE_COOL, 10.0f, F64);
     u.set_enforce_setpoint_limits_on_status(true);
@@ -5648,9 +5648,6 @@ static void setpoint_limit_checks() {
     u.setting_guard_clear_(40000, false);
 #ifdef USE_TOSHIBA_AB_MONITOR_SCAN
     u.scan_.active = true;
-    u.limits_tick_(50000);
-    assert(u.write_queue_.empty());
-    u.scan_.active = false;
 #endif
     u.limits_tick_(60000);
     assert(temps(u).size() == 1);
@@ -6788,6 +6785,7 @@ static void hm_classic_reply_checks() {
 #include "test_watch_snapshot.h"
 #include "test_scan_pause.h"
 #include "test_memory_scan.h"
+#include "test_scan_commands.h"
 
 int main() {
   zone_mode_capability_checks();
@@ -6868,6 +6866,7 @@ int main() {
   bus_sim::scan_pause_all_checks();
   bus_sim::dn_scan_checks();
   bus_sim::memory_checks();
+  bus_sim::scan_command_checks();
   // What the board does is the same whichever framing it transmits in.
   test_hm_transmit_framing = true;
   hm_registration_checks();

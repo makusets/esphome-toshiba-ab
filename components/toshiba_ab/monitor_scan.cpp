@@ -4,10 +4,11 @@
 //    indoor or outdoor E8 number (tag e8_scan), and
 //  - snapshot: the listed monitor, E8 and outdoor E8 numbers, as fast as the
 //    bus allows (tag e8_scan).
-// Regular polling is paused while it runs; commands and the board's 0x55
-// temperature report (without which a head raises E03) still go out, ahead of
-// the next question. Their replies are 1C/58 status and 18 ACK frames; an 18
-// is only taken when it names E8. Raw frames are held. Replies do not echo the
+// Regular polling is paused while it runs; commands (function switches and the
+// setpoint limit correction included) and the board's 0x55 temperature report
+// (without which a head raises E03) still go out, ahead of the next question.
+// Their replies are 1C/58 status and 18 ACK frames (80 A1 ..); an 18 is only
+// taken when it names E8 or 0C. Raw frames are held. Replies do not echo the
 // number, so a reply is credited to the number in flight only while a question
 // is outstanding; a late one is dropped.
 #include "toshiba_ab.h"
