@@ -524,7 +524,12 @@ The lines have tag `e8_scan`, at INFO. A change of mode or setpoint meanwhile is
 - It doesn't start, and stops at once, in setting mode, with a fault code, in read-only mode or before the
   board is registered. Like `setting_mode:`, it therefore also stops the board's own traffic while a
   setting session is detected.
-- The first hourly turn is at least 2 minutes after boot. A turn that can't start is skipped and logged.
+- The first hourly turn is at least 2 minutes after boot. A turn that can't start is skipped and logged,
+  except one held up by a running scan or by raw frames: that one is logged once and tried again every
+  minute until it starts.
+- Nothing starts within 10 s of the last `toshiba_ab.send_raw_frame`, so that a snapshot or scan doesn't
+  break into a DN scan run from YAML. A button press is refused, with the reason in the log and the progress
+  sensor. The board's own announce doesn't count.
 
 `monitor_scan:`'s stop button and progress sensor, if configured, work for a snapshot too.
 
@@ -554,7 +559,10 @@ SCAN done answered=41 a2=180 a3=0 timeout=35 other=0 elapsed=612s
 | `e8_button` / `outdoor_e8_button` | none | Scans every indoor or outdoor E8 number (see below). |
 | `progress` | none | Text sensor: `0x3A/0xFF`, `done: 41 answered`, `aborted: setting mode`, `refused: …`. |
 | `reply_timeout` | `5s` | Wait for one reply (1–60 s). |
-| `spacing` | `1s` | Minimum gap between queries (1–60 s). |
+| `spacing` | `1s` | Minimum gap between queries (1–60 s). Not used with `quiet_time`. |
+| `quiet_time` | none | `250ms`–`500ms`: ask as a snapshot does, instead of `spacing` (see below). |
+| `max_pause` | none | `60s`–`120s`: after this long, let normal polling run for a minute (see below). |
+| `memory_scan` | `false` | Builds the memory scan (see below). |
 | `first_code` / `last_code` | `0x00` / `0xFE` | Range to scan. Code `0xFF` clears the outdoor unit's check code, so it is never queried: it logs `SCAN code=0xFF result=skipped`. |
 
 ```yaml
@@ -567,7 +575,7 @@ climate:
       progress: Monitor Scan Progress
 ```
 
-While a scan runs, regular polling is paused and raw frames are held. Commands, `report_sensor_temp`
+While a scan runs, regular polling is paused and raw frames are dropped, with a warning. Commands, `report_sensor_temp`
 frames, the room temperature report and the keep-alive still go out, ahead of the next scan query:
 without the report a u-series head raises E03 after about three minutes. TA can't be polled during a
 scan, so the report keeps using the last reading from before it. Scan replies are not published to any sensor and do not
@@ -601,10 +609,85 @@ as ÷10, and the code's name from `docs/frame_formats.md`, and prints a summary.
 
 The lines are those of a `snapshot:` (tag `e8_scan`), with `scan E8` or `scan outdoor E8` in the start and
 end lines. `reply_timeout` and `spacing` apply; a busy number is asked again once after 10 s, and one with
-no answer is not asked again. A full scan takes about 6 minutes if nearly every number answers, so commands
+no answer is not asked again. A full scan takes about 6 minutes at `spacing: 1s` if nearly every number answers, so commands
 and the temperature report go out meanwhile. As a snapshot, it doesn't run with a fault code showing, and
 with either button configured the board stops its own traffic while a setting session is detected. The
 answers are not parsed by `tools/parse_monitor_scan.py`.
+
+#### Faster scans, with breaks for normal polling
+
+```yaml
+    monitor_scan:
+      button: Scan Monitor Codes
+      progress: Monitor Scan Progress
+      quiet_time: 250ms   # 250 to 500 ms
+      max_pause: 100s     # 60 to 120 s
+```
+
+Both apply to the monitor, E8 and memory scans, and both are off unless given.
+
+- **`quiet_time`** is the snapshot's sending rule: each question goes after this much quiet, counted from the
+  last byte heard, plus a random 0 to 50 ms, with no minimum spacing. After a missing answer the next
+  question still waits, so that a late one is not taken for it.
+- **`max_pause`:** after this long the scan stops asking, regular polling runs for 60 s, and the scan carries
+  on where it was. A reading that came due while the scan ran is asked at the start of the break, so with
+  `100s` a sensor polled every 60 s waits about 160 s at most. The progress sensor shows `waiting`, and both
+  moments are logged. Raw frames are dropped through the break too. There is no break when fewer than 10
+  questions are left. A snapshot has none.
+
+With both, a full monitor or E8 scan takes about 3½ minutes.
+
+#### Memory scan
+
+`0C` reads the memory of the indoor or outdoor unit (that it is memory is **inferred**). With
+`memory_scan: true` it is started from a lambda:
+
+```yaml
+climate:
+  - platform: toshiba_ab
+    id: ac
+    # ...
+    monitor_scan:
+      button: Scan Monitor Codes
+      stop_button: Stop Monitor Scan
+      progress: Monitor Scan Progress
+      quiet_time: 250ms
+      memory_scan: true
+button:
+  - platform: template
+    name: Scan Indoor Memory
+    on_press:
+      - lambda: id(ac).start_memory_scan(false, 0x0000, 0x00FF);  // outdoor, first, last
+```
+
+> A memory scan log can contain a unit's **serial number**. Check it before sharing it.
+
+At the start of every scan the size of a read is found: 32 bytes, or 24, 16, 8, 4 or 2 if the unit doesn't
+give that many correctly. The expected time is logged and shown when it starts.
+
+```text
+start scan 0C: 0000 to 00FF, about 8 s; heap 18776 free, 10232 largest block
+0C size check: 32 bytes ok
+0C 0040 size 9F value 00 00 00 00 00 00 00 00 84 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+out 0C 0000 size 81 value E2 02
+0C 0500 size 9F not available
+end scan 0C: asked 8, value 8, not available 0, busy 0, no answer 0, complete; 7 s; heap 18504 free, 10232 largest block
+```
+
+A read with no answer or a busy one is asked once more (after 1 s, or 10 s when busy), then logged. Five
+reads in a row without an answer end the scan, and so do 256 addresses in a row that are refused. Zeros are
+data. The rest is as for an E8 scan: what stops it, commands and the temperature report first, the stop
+button and the progress sensor.
+
+In simulation with `quiet_time: 250ms` and `max_pause: 100s`, `0000`–`00FF` takes about 7 s at 32 bytes and
+1½ minutes at 2; `0000`–`0FFF` about 1½ minutes at 32 bytes and 33 minutes at 2.
+
+#### Running scans from a lambda
+
+`start_monitor_scan()`, `start_e8_scan(esphome::toshiba_ab::ReadSource::E8)` (or `::OUTDOOR_E8`),
+`start_memory_scan(outdoor, first, last)` and `start_snapshot()` return whether the scan started.
+`scan_running()` is true while one runs. `scan_end()` then gives `ScanEnd::COMPLETE`, `STOPPED`, `REFUSED` or
+`ENDED_EARLY`, and `scan_end_reason()` the reason for the last two.
 
 ### Field-setting sessions (u-series VRF)
 
