@@ -1530,6 +1530,67 @@ void __attribute__((noinline)) ToshibaAbClimate::send_e8_query_(uint8_t id, Read
   this->send_command(cmd);
 }
 
+#ifdef USE_TOSHIBA_AB_MEMORY_SCAN
+// The size byte is 80 plus the number of bytes, minus 1:
+//   indoor   15  08 0C <size> 00 <hi> <lo> 00
+//   outdoor  17  08 80 EF 00 0C <size> 00 <hi> <lo> 00
+void __attribute__((noinline)) ToshibaAbClimate::send_memory_query_() {
+  const MonitorScan &s = this->scan_;
+  const uint8_t size = 0x80 + s.memory_want - 1;
+  const uint8_t hi = s.memory_at >> 8, lo = s.memory_at & 0xFF;
+  this->last_sensor_query_ms_ = millis();
+  DataFrame cmd{};
+  if (s.source == ReadSource::E8) {
+    const uint8_t tail[] = {size, 0x00, hi, lo, 0x00};
+    write_read_envelope(&cmd, this->remote_address_, this->master_address_, this->command_mode_read_, MARKER_MEMORY,
+                        tail, sizeof(tail));
+  } else {
+    cmd.source = this->remote_address_;
+    cmd.dest = this->master_address_;
+    cmd.opcode1 = OPCODE_SENSOR_QUERY;
+    cmd.data_length = 10;
+    const uint8_t payload[] = {this->command_mode_read_, 0x80, 0xEF, 0x00, MARKER_MEMORY, size, 0x00, hi, lo, 0x00};
+    std::memcpy(cmd.data, payload, sizeof(payload));
+    cmd.data[cmd.data_length] = cmd.calculate_crc();
+  }
+  this->send_command(cmd);
+}
+
+// The answer to the memory scan's question, if this is it:
+//   indoor   18  80 0C <bytes> 00 <hi> <lo> 00           80 A2|A3 00 0C
+//   outdoor  1A  80 EF 80 00 0C <bytes> 00 <hi> <lo> 00  80 EF 80 00 A2|A3 00 0C
+// A value counts only with the address and the number of bytes asked for. A
+// refusal names neither, so it is taken only while the question is out.
+bool __attribute__((noinline)) ToshibaAbClimate::memory_answer_(const DataFrame *frame) {
+  const MonitorScan &s = this->scan_;
+  if (!this->scan_holds_queue_() || s.kind != ScanKind::MEMORY || !s.awaiting || this->setting_guard_active_())
+    return false;
+  const bool indoor = s.source == ReadSource::E8;
+  if (frame->opcode1 != (indoor ? OPCODE_ACK : OPCODE_SENSOR_VALUE) || frame->source != this->master_address_ ||
+      frame->dest != this->remote_address_ || frame->data[0] != this->command_mode_write_)
+    return false;
+  // From the byte that is 0C, A2 or A3 on.
+  const uint8_t skip = indoor ? 1 : 4;
+  if (frame->data_length <= skip || (!indoor && (frame->data[1] != 0xEF || frame->data[2] != this->command_mode_write_ ||
+                                                 frame->data[3] != 0x00)))
+    return false;
+  const uint8_t *d = frame->data + skip;
+  const uint8_t len = frame->data_length - skip;
+  if (d[0] == 0xA2 || d[0] == 0xA3) {
+    if (len < 3 || d[1] != 0x00 || d[2] != MARKER_MEMORY)
+      return false;
+    this->memory_result_(d[0] == 0xA2 ? ReadStatus::NOT_AVAILABLE : ReadStatus::BUSY, nullptr);
+    return true;
+  }
+  const uint8_t n = s.memory_want;
+  if (len != n + 5 || d[0] != MARKER_MEMORY || d[n + 1] != 0x00 || d[n + 2] != (s.memory_at >> 8) ||
+      d[n + 3] != (s.memory_at & 0xFF) || d[n + 4] != 0x00)
+    return false;
+  this->memory_result_(ReadStatus::VALUE, d + 1);
+  return true;
+}
+#endif
+
 void ToshibaAbClimate::send_sensor_query(uint8_t sensor_id, ReadSource source) {
   if (source != ReadSource::MONITOR) {
     this->send_e8_query_(sensor_id, source);
@@ -3041,6 +3102,9 @@ void ToshibaAbClimate::process_received_data(const struct DataFrame *frame) {
         log_data_frame("ACK", frame);
         this->handle_pending_command_ack_(frame);
         this->take_e8_answer_(frame);
+#ifdef USE_TOSHIBA_AB_MEMORY_SCAN
+        this->memory_answer_(frame);
+#endif
 
         // Check for an announce ACK addressed to this remote: 6th raw byte == 0x0D (index 5).
         // When this is received after boot, the remote can stop announcing itself.

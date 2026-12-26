@@ -144,6 +144,12 @@ with tempfile.TemporaryDirectory(prefix="monitor-config-", dir=work) as temp:
         except subprocess.CalledProcessError:
             continue
         raise AssertionError(f"monitor_scan accepted {bad}")
+    # memory_scan: off unless asked for; it turns the setting guard on.
+    for index, options, built in ((60, {}, False), (61, {"memory_scan": False}, False), (62, {"memory_scan": True}, True)):
+        source = generate(temp, index, {"frame_format": "hm", "monitor_scan": {"button": "Scan", **options}})
+        defines = (temp / f"build-{index}/src/esphome/core/defines.h").read_text()
+        assert ("#define USE_TOSHIBA_AB_MEMORY_SCAN" in defines) == built, options
+        assert ("set_setting_mode_guard(true)" in source) == built, options
     # functions: absent emits nothing (no define, no setters); present builds
     # the switches, the resend interval and the percentage sensor.
     source = generate(temp, 20, {"frame_format": "hm"})

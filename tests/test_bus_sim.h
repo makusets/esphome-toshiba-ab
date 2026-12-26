@@ -114,6 +114,7 @@ struct Board : Clock, TestEstia {
   std::string log;         // captured scan, snapshot and watch lines
   std::function<Answer(const Question &, unsigned attempt)> behaviour;
   std::map<std::pair<int, int>, unsigned> attempts;
+  std::function<void(const std::vector<uint8_t> &)> on_other;  // any other frame the board sent
   bool pings{true};
   size_t deepest_queue{0};
   unsigned collisions{0};
@@ -194,6 +195,8 @@ struct Board : Clock, TestEstia {
       transmit(classic(unit_address, board_address, 0x18, {0x80, 0xA1, 0x00, 0x55}), ANSWER_DELAY_MS);
     } else if (w[2] == 0x11) {
       transmit(classic(unit_address, board_address, 0x18, {0x80, 0xA1, 0x00, w[5]}), ANSWER_DELAY_MS);
+    } else if (on_other) {
+      on_other(w);
     }
   }
 
@@ -287,5 +290,102 @@ static void first_question_checks() {
   }
   std::cout << "First question checks passed\n";
 }
+
+// ---- the unit's memory (0C) --------------------------------------------------
+
+struct MemoryRead {
+  bool outdoor;
+  uint16_t at;
+  uint8_t bytes;
+  uint32_t when;
+};
+
+// A read the board sent, in the classic layout it keeps.
+static std::optional<MemoryRead> memory_read_of(const std::vector<uint8_t> &w) {
+  if (w.size() == 12 && w[2] == 0x15 && w[3] == 7 && w[5] == 0x0C && w[7] == 0 && w[10] == 0)
+    return MemoryRead{false, uint16_t(w[8] << 8 | w[9]), uint8_t(w[6] - 0x7F), 0};
+  if (w.size() == 15 && w[2] == 0x17 && w[3] == 10 && w[8] == 0x0C && w[10] == 0 && w[13] == 0)
+    return MemoryRead{true, uint16_t(w[11] << 8 | w[12]), uint8_t(w[9] - 0x7F), 0};
+  return {};
+}
+
+// A unit's frame in HM, from the data its classic form carries.
+static std::vector<uint8_t> hm_from_unit(uint8_t unit, uint8_t to, uint8_t opcode, const std::vector<uint8_t> &data) {
+  std::vector<uint8_t> f{0xA0, 0x00, opcode, 0, 0x00, uint8_t(data[0] >> 4), unit, uint8_t(data[0] & 0x0F), to, 0x00};
+  for (size_t i = 1; i < data.size(); ++i) {
+    f.push_back(data[i]);
+    if (opcode == 0x1A && i == 1) f.push_back(0x00);
+  }
+  f[3] = uint8_t(f.size() - 4);
+  uint16_t x = 0xFFFF;  // CRC-16/MCRF4XX
+  for (const uint8_t b : f) {
+    x ^= b;
+    for (int i = 0; i < 8; ++i) x = (x & 1) ? (x >> 1) ^ 0x8408 : x >> 1;
+  }
+  f.push_back(x >> 8);
+  f.push_back(x & 0xFF);
+  return f;
+}
+
+static std::vector<uint8_t> memory_answer_frame(bool outdoor, uint16_t at, const std::vector<uint8_t> &bytes,
+                                                uint8_t to, uint8_t refusal = 0) {
+  std::vector<uint8_t> d = outdoor ? std::vector<uint8_t>{0x80, 0xEF, 0x80, 0x00} : std::vector<uint8_t>{0x80};
+  if (refusal != 0) {
+    d.insert(d.end(), {refusal, 0x00, 0x0C});
+  } else {
+    d.push_back(0x0C);
+    d.insert(d.end(), bytes.begin(), bytes.end());
+    d.insert(d.end(), {0x00, uint8_t(at >> 8), uint8_t(at & 0xFF), 0x00});
+  }
+  return hm_from_unit(0x00, to, outdoor ? 0x1A : 0x18, d);
+}
+
+struct MemoryUnit {
+  enum Longer { REFUSE, SHORT, WRONG, SILENT };
+  Board &board;
+  uint8_t most{32};  // bytes it gives in one read
+  Longer longer{REFUSE};
+  std::function<uint8_t(bool, uint32_t)> content = [](bool outdoor, uint32_t at) {
+    return uint8_t(at * 7 + (at >> 8) * 3 + (outdoor ? 0x91 : 0x05));
+  };
+  std::function<bool(uint32_t)> refused;  // a read that starts there is refused
+  // Instead of the usual answer to a read, on its nth time: true when done.
+  std::function<bool(const MemoryRead &, unsigned)> special;
+  std::vector<MemoryRead> reads;
+  std::map<std::pair<int, int>, unsigned> times;
+
+  explicit MemoryUnit(Board &b) : board(b) {
+    b.on_other = [this](const std::vector<uint8_t> &w) { this->heard(w); };
+  }
+  std::vector<uint8_t> bytes(bool outdoor, uint16_t at, uint8_t n) const {
+    std::vector<uint8_t> out;
+    for (uint32_t i = 0; i < n; ++i) out.push_back(content(outdoor, at + i));
+    return out;
+  }
+  void answer(const MemoryRead &r, uint32_t delay = ANSWER_DELAY_MS) {
+    board.transmit(memory_answer_frame(r.outdoor, r.at, bytes(r.outdoor, r.at, r.bytes), board.board_address), delay);
+  }
+  void refuse(const MemoryRead &r, uint8_t how, uint32_t delay = ANSWER_DELAY_MS) {
+    board.transmit(memory_answer_frame(r.outdoor, r.at, {}, board.board_address, how), delay);
+  }
+  void heard(const std::vector<uint8_t> &w) {
+    auto r = memory_read_of(w);
+    if (!r) return;
+    r->when = g_sim_ms - board.start_ms;
+    reads.push_back(*r);
+    const unsigned n = ++times[{r->outdoor * 65536 + r->at, r->bytes}];
+    if (special && special(*r, n)) return;
+    if (refused && refused(r->at)) return refuse(*r, 0xA2);
+    if (r->bytes <= most) return answer(*r);
+    auto data = bytes(r->outdoor, r->at, r->bytes);
+    if (longer == REFUSE) return refuse(*r, 0xA2);
+    if (longer == SILENT) return;
+    if (longer == SHORT)
+      data.resize(most);
+    else
+      std::fill(data.begin() + most, data.end(), 0xEE);
+    board.transmit(memory_answer_frame(r->outdoor, r->at, data, board.board_address), ANSWER_DELAY_MS);
+  }
+};
 
 }  // namespace bus_sim

@@ -88,6 +88,7 @@ CONF_WATCH = "watch"
 CONF_SNAPSHOT = "snapshot"
 CONF_QUIET_TIME = "quiet_time"
 CONF_MAX_PAUSE = "max_pause"
+CONF_MEMORY_SCAN = "memory_scan"
 CONF_BUTTON = "button"
 CONF_STOP_BUTTON = "stop_button"
 CONF_E8_BUTTON = "e8_button"
@@ -560,6 +561,8 @@ def _monitor_scan_schema(value):
                 cv.positive_time_period_milliseconds,
                 cv.Range(min=cv.TimePeriod(seconds=60), max=cv.TimePeriod(seconds=120)),
             ),
+            # Builds the memory scan, started from a lambda: start_memory_scan(outdoor, first, last).
+            cv.Optional(CONF_MEMORY_SCAN, default=False): cv.boolean,
             cv.Optional(CONF_FIRST_CODE, default=0x00): cv.hex_uint8_t,
             # 0xFF clears the outdoor unit's check code: skipped even if asked for.
             cv.Optional(CONF_LAST_CODE, default=0xFE): cv.hex_uint8_t,
@@ -1325,6 +1328,8 @@ async def to_code(config):
         if CONF_MAX_PAUSE in scan:
             cg.add_define("USE_TOSHIBA_AB_SCAN_PAUSE")
             cg.add(var.set_monitor_scan_max_pause(scan[CONF_MAX_PAUSE].total_milliseconds))
+        if scan[CONF_MEMORY_SCAN]:
+            cg.add_define("USE_TOSHIBA_AB_MEMORY_SCAN")
         if CONF_PROGRESS in scan:
             progress = await text_sensor.new_text_sensor(scan[CONF_PROGRESS])
             cg.add(var.set_monitor_scan_progress(progress))
@@ -1356,7 +1361,9 @@ async def to_code(config):
                 cg.add(var.add_snapshot(getattr(ReadSource, source), number))
     if config.get(CONF_RESTORE_POWER_AFTER_SETTING_MODE) or any(
         key in config for key in (CONF_SETTING_MODE, CONF_RESTORE_POWER_SWITCH, CONF_SETTING_MODE_HINT, CONF_SNAPSHOT)
-    ) or any(key in config.get(CONF_MONITOR_SCAN, {}) for key in E8_SCAN_BUTTONS):
+    ) or any(key in config.get(CONF_MONITOR_SCAN, {}) for key in E8_SCAN_BUTTONS) or config.get(
+        CONF_MONITOR_SCAN, {}
+    ).get(CONF_MEMORY_SCAN):
         cg.add(var.set_setting_mode_guard(True))
     if CONF_SETTING_MODE in config:
         sens = await binary_sensor.new_binary_sensor(config[CONF_SETTING_MODE])

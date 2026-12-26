@@ -4,11 +4,13 @@
 
 namespace bus_sim {
 
-enum class Which { MONITOR, E8, OUTDOOR };
+enum class Which { MONITOR, E8, OUTDOOR, MEMORY };
 
 static void start(Board &board, Which which) {
   if (which == Which::MONITOR)
     board.start_monitor_scan();
+  else if (which == Which::MEMORY)
+    board.start_memory_scan(false, 0x0000, 0x0FFF);
   else
     board.start_e8_scan(which == Which::E8 ? ReadSource::E8 : ReadSource::OUTDOOR_E8);
 }
@@ -187,14 +189,17 @@ static void scan_pause_checks() {
 
 // Stop, a command, a fault code and setting mode during a break.
 static void scan_pause_event_checks() {
-  const auto begin = [](Loaded &l, Which which) {
+  std::unique_ptr<MemoryUnit> unit;  // for the memory scan's reads
+  const auto begin = [&unit](Loaded &l, Which which) {
+    unit = std::make_unique<MemoryUnit>(l.board);
+    unit->most = 2;
     l.run(5000);
     start(l.board, which);
     while (!l.board.scan_.paused) l.step();
     l.run(10000);
     assert(l.board.scan_.active);
   };
-  for (const Which which : {Which::MONITOR, Which::E8}) {
+  for (const Which which : {Which::MONITOR, Which::E8, Which::MEMORY}) {
     // Stop: ends it, and polling goes on.
     {
       Loaded l;

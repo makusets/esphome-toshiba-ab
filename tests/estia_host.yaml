@@ -55,6 +55,7 @@ climate:
       # Built into the host tree; the tests set their own values.
       quiet_time: 250ms
       max_pause: 100s
+      memory_scan: true
   # Builds the function switches and the percentage sensor for the Normal/HM tests.
   - platform: toshiba_ab
     name: HM Functions

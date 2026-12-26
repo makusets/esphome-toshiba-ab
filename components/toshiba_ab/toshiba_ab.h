@@ -298,6 +298,8 @@ enum class ReadSource : uint8_t {
 };
 constexpr uint8_t MARKER_MONITOR = 0x2C;
 constexpr uint8_t MARKER_E8 = 0xE8;
+// Reads the unit's memory: a 16-bit address and 1 or more bytes, both repeated by the answer.
+constexpr uint8_t MARKER_MEMORY = 0x0C;
 
 inline const char *read_source_log_name(ReadSource source) {
   return source == ReadSource::E8 ? "E8" : source == ReadSource::OUTDOOR_E8 ? "Outdoor E8" : "0x1A: sensor";
@@ -305,7 +307,7 @@ inline const char *read_source_log_name(ReadSource source) {
 
 #ifdef USE_TOSHIBA_AB_MONITOR_SCAN
 // What the scan engine is running.
-enum class ScanKind : uint8_t { MONITOR, E8, OUTDOOR_E8, SNAPSHOT };
+enum class ScanKind : uint8_t { MONITOR, E8, OUTDOOR_E8, SNAPSHOT, MEMORY };
 #endif
 
 #ifdef TOSHIBA_AB_READ_LINES
@@ -1738,6 +1740,11 @@ class ToshibaAbClimate : public Component, public uart::UARTDevice, public clima
   void stop_monitor_scan();
   // Every number 00 to FE of indoor or outdoor E8.
   void start_e8_scan(ReadSource source);
+#ifdef USE_TOSHIBA_AB_MEMORY_SCAN
+  // memory_scan: every address from first to last of the indoor or outdoor
+  // unit, several at a time. False when it did not start.
+  bool start_memory_scan(bool outdoor, uint16_t first, uint16_t last);
+#endif
 #ifdef USE_TOSHIBA_AB_SCAN_QUIET
   // quiet_time: the snapshot's sending rule for monitor_scan's scans.
   void set_monitor_scan_quiet_time(uint32_t ms) { scan_quiet_ms_ = ms; }
@@ -2070,6 +2077,18 @@ class ToshibaAbClimate : public Component, public uart::UARTDevice, public clima
     uint32_t spacing_ms{MONITOR_QUERY_SPACING_MS};
     climate::ClimateMode mode{climate::CLIMATE_MODE_OFF};  // as last logged
     float setpoint{NAN};
+#ifdef USE_TOSHIBA_AB_MEMORY_SCAN
+    // Memory scan: the source is E8 for the indoor unit, OUTDOOR_E8 for the other.
+    uint16_t memory_first{0}, memory_last{0};
+    uint32_t memory_next{0};  // the next address; past FFFF at the very end
+    uint16_t memory_at{0};    // the address and length being asked
+    uint8_t memory_want{0};
+    uint8_t memory_size{0};   // bytes per read, once found
+    uint8_t memory_check{0};  // the size check's question; MEMORY_SCANNING after it
+    uint8_t memory_try{0};    // which size it is trying
+    uint8_t start_bytes[2]{}, end_bytes[2]{};
+    uint16_t refused_run{0};  // addresses in a row
+#endif
 #ifdef USE_TOSHIBA_AB_SCAN_PAUSE
     bool paused{false};        // max_pause: normal polling runs meanwhile
     uint32_t running_ms{0};    // the start, or the end of the last break
@@ -2083,6 +2102,16 @@ class ToshibaAbClimate : public Component, public uart::UARTDevice, public clima
   uint32_t scan_max_pause_ms_{0};  // 0: no breaks
   bool scan_break_tick_(uint32_t now);
   void scan_break_begin_(uint32_t now);
+#endif
+#ifdef USE_TOSHIBA_AB_MEMORY_SCAN
+  static constexpr uint8_t MEMORY_SCANNING = 3;
+  void memory_begin_();
+  void memory_load_();
+  void send_memory_query_();
+  bool memory_answer_(const DataFrame *frame);
+  void memory_result_(ReadStatus status, const uint8_t *bytes);
+  void memory_size_check_(ReadStatus status, const uint8_t *bytes);
+  uint32_t memory_estimate_s_() const;
 #endif
   uint16_t scan_left_() const;
   const char *scan_title_() const;

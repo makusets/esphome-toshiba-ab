@@ -88,14 +88,24 @@ static constexpr uint32_t LATE_ANSWER_OUTDOOR_MS = 1000;
 static constexpr uint32_t SECOND_ANSWER_MS = 4000;
 static constexpr uint8_t SNAPSHOT_MAX_SILENT = 5;
 static constexpr uint8_t SNAPSHOT_JITTER_MS = 50;
+#ifdef USE_TOSHIBA_AB_MEMORY_SCAN
+// The read sizes the size check tries, and where it reads: known content.
+static constexpr uint8_t MEMORY_SIZES[] = {32, 24, 16, 8, 4};
+static constexpr uint8_t MEMORY_FALLBACK_SIZE = 2;
+static constexpr uint16_t MEMORY_CHECK_INDOOR = 0x0040;
+static constexpr uint16_t MEMORY_CHECK_OUTDOOR = 0x0000;
+static constexpr uint16_t MEMORY_MAX_REFUSED = 256;
+#endif
 
-static const char *scan_name(ScanKind kind) {
+static const char *scan_name(ScanKind kind, ReadSource source) {
+  if (kind == ScanKind::MEMORY)
+    return source == ReadSource::E8 ? "scan 0C" : "scan out 0C";
   return kind == ScanKind::SNAPSHOT ? "snapshot scan" : kind == ScanKind::E8 ? "scan E8" : "scan outdoor E8";
 }
 
 // The scan's name in its break lines.
 const char *ToshibaAbClimate::scan_title_() const {
-  return this->scan_.kind == ScanKind::MONITOR ? "scan monitor" : scan_name(this->scan_.kind);
+  return this->scan_.kind == ScanKind::MONITOR ? "scan monitor" : scan_name(this->scan_.kind, this->scan_.source);
 }
 
 // How many questions are still to be asked.
@@ -250,7 +260,7 @@ void ToshibaAbClimate::start_scan_(ScanKind kind) {
     if (kind == ScanKind::MONITOR)
       SCAN_LOGW("SCAN refused: %s", why);
     else
-      LIST_LOGI("%s not started: %s", scan_name(kind), why);
+      LIST_LOGI("%s not started: %s", scan_name(kind, this->scan_.source), why);
     if (!s.active) {
       s.end = 3;
       s.abort_reason = why;
@@ -292,7 +302,8 @@ void ToshibaAbClimate::start_scan_(ScanKind kind) {
   // already out has been answered or given up.
   s.next_ms = now;
   s.total = 0xFF;  // 00 to FE
-  s.source = kind == ScanKind::OUTDOOR_E8 ? ReadSource::OUTDOOR_E8 : ReadSource::E8;
+  if (kind != ScanKind::MEMORY)  // start_memory_scan() has set it
+    s.source = kind == ScanKind::OUTDOOR_E8 ? ReadSource::OUTDOOR_E8 : ReadSource::E8;
 #ifdef USE_TOSHIBA_AB_SNAPSHOT
   if (kind == ScanKind::SNAPSHOT) {
     s.total = 0;
@@ -301,10 +312,16 @@ void ToshibaAbClimate::start_scan_(ScanKind kind) {
 #endif
   s.mode = this->mode;
   s.setpoint = this->target_temperature;
-  this->scan_load_(0);
+  if (kind != ScanKind::MEMORY)
+    this->scan_load_(0);
   unsigned free_bytes, largest;
   heap_now(free_bytes, largest);
-  LIST_LOGI("start %s: heap %u free, %u largest block", scan_name(kind), free_bytes, largest);
+  #ifdef USE_TOSHIBA_AB_MEMORY_SCAN
+  if (kind == ScanKind::MEMORY)
+    this->memory_begin_();
+  else
+#endif
+    LIST_LOGI("start %s: heap %u free, %u largest block", scan_name(kind, s.source), free_bytes, largest);
   this->scan_log_state_("start");
 }
 
@@ -319,6 +336,191 @@ void ToshibaAbClimate::start_monitor_scan() { this->start_scan_(ScanKind::MONITO
 void ToshibaAbClimate::start_e8_scan(ReadSource source) {
   this->start_scan_(source == ReadSource::OUTDOOR_E8 ? ScanKind::OUTDOOR_E8 : ScanKind::E8);
 }
+
+#ifdef USE_TOSHIBA_AB_MEMORY_SCAN
+bool ToshibaAbClimate::start_memory_scan(bool outdoor, uint16_t first, uint16_t last) {
+  MonitorScan &s = this->scan_;
+  const ReadSource source = outdoor ? ReadSource::OUTDOOR_E8 : ReadSource::E8;
+  const char *why = s.active ? "a scan is already running" : first > last ? "start is above end" : nullptr;
+  if (why != nullptr) {
+    LIST_LOGI("%s not started: %s", scan_name(ScanKind::MEMORY, source), why);
+    if (!s.active) {
+      s.end = 3;
+      s.abort_reason = why;
+      s.dirty = true;
+    }
+    return false;
+  }
+  s.source = source;
+  s.memory_first = first;
+  s.memory_last = last;
+  this->start_scan_(ScanKind::MEMORY);
+  return s.active;
+}
+
+// From start_scan_(): the size is found before the first address is read.
+void ToshibaAbClimate::memory_begin_() {
+  MonitorScan &s = this->scan_;
+  s.memory_check = 0;
+  s.memory_try = 0;
+  s.memory_size = MEMORY_SIZES[0];  // for the expected time until it is known
+  s.memory_next = s.memory_first;
+  s.refused_run = 0;
+  s.index = 0;
+  s.total = (s.memory_last - s.memory_first) / s.memory_size + 1;
+  this->memory_load_();
+  unsigned free_bytes, largest;
+  heap_now(free_bytes, largest);
+  LIST_LOGI("start %s: %04X to %04X, about %" PRIu32 " s; heap %u free, %u largest block",
+            scan_name(s.kind, s.source), s.memory_first, s.memory_last, this->memory_estimate_s_(), free_bytes, largest);
+}
+
+// How long the reads still to come are expected to take, breaks included.
+uint32_t ToshibaAbClimate::memory_estimate_s_() const {
+  const MonitorScan &s = this->scan_;
+  // Question and answer at 2400 baud, the unit's delay, then the wait.
+  const uint32_t quiet = this->scan_quiet_();
+  const uint32_t per = (32 + s.memory_size) * 46 / 10 + 180 + (quiet != 0 ? quiet + SNAPSHOT_JITTER_MS / 2 : s.spacing_ms);
+  uint32_t ms = (s.total - s.index) * per;
+  if (s.memory_check == 0)
+    ms += 3 * per;  // the size check of a unit that gives 32
+#ifdef USE_TOSHIBA_AB_SCAN_PAUSE
+  if (this->scan_max_pause_ms_ != 0 && s.total - s.index >= SCAN_BREAK_MIN_LEFT)
+    ms += ms / this->scan_max_pause_ms_ * SCAN_BREAK_MS;
+#endif
+  return (ms + 500) / 1000;
+}
+
+// The next question: the size check's, or the next read. The last read stops at
+// the end address.
+void ToshibaAbClimate::memory_load_() {
+  MonitorScan &s = this->scan_;
+  const uint16_t base = s.source == ReadSource::E8 ? MEMORY_CHECK_INDOOR : MEMORY_CHECK_OUTDOOR;
+  switch (s.memory_check) {
+    case 0:  // the first two bytes of the block
+      s.memory_at = base;
+      s.memory_want = 2;
+      break;
+    case 1:  // and its last two
+      s.memory_at = base + MEMORY_SIZES[s.memory_try] - 2;
+      s.memory_want = 2;
+      break;
+    case 2:  // then all of it at once
+      s.memory_at = base;
+      s.memory_want = MEMORY_SIZES[s.memory_try];
+      break;
+    default:
+      s.memory_at = s.memory_next;
+      s.memory_want = std::min<uint32_t>(s.memory_size, s.memory_last - s.memory_next + 1);
+  }
+}
+
+// A size passes when the block comes complete and both its ends match what two
+// short reads got.
+__attribute__((noinline)) void ToshibaAbClimate::memory_size_check_(ReadStatus status, const uint8_t *bytes) {
+  MonitorScan &s = this->scan_;
+  const bool value = status == ReadStatus::VALUE;
+  uint8_t found = 0;
+  if (s.memory_check == 0) {
+    if (value) {
+      std::memcpy(s.start_bytes, bytes, 2);
+      s.memory_check = 1;
+    } else {
+      found = MEMORY_FALLBACK_SIZE;
+    }
+  } else if (s.memory_check == 1 && value) {
+    std::memcpy(s.end_bytes, bytes, 2);
+    s.memory_check = 2;
+  } else if (s.memory_check == 2 && value && std::memcmp(bytes, s.start_bytes, 2) == 0 &&
+             std::memcmp(bytes + s.memory_want - 2, s.end_bytes, 2) == 0) {
+    found = s.memory_want;
+  } else if (++s.memory_try < sizeof(MEMORY_SIZES)) {
+    s.memory_check = 1;
+  } else {
+    found = MEMORY_FALLBACK_SIZE;
+  }
+  if (found == 0)
+    return;
+  s.memory_check = MEMORY_SCANNING;
+  s.memory_size = found;
+  s.total = (s.memory_last - s.memory_first) / found + 1;
+  const char *prefix = s.source == ReadSource::E8 ? "" : "out ";
+  if (found == MEMORY_SIZES[0])
+    LIST_LOGI("%s0C size check: %u bytes ok", prefix, found);
+  else if (found != MEMORY_FALLBACK_SIZE)
+    LIST_LOGI("%s0C size check: %u bytes ok, about %" PRIu32 " s", prefix, found, this->memory_estimate_s_());
+  else
+    LIST_LOGI("%s0C size check: using %u bytes, about %" PRIu32 " s", prefix, found, this->memory_estimate_s_());
+}
+
+// One line per read. The longest is 32 bytes: kept off the stack.
+static __attribute__((noinline)) void log_memory_line(ReadSource source, uint16_t at, uint8_t want, ReadStatus status,
+                                                      const uint8_t *bytes) {
+  static char hex[MEMORY_SIZES[0] * 3 + 1];
+  size_t n = 0;
+  if (status == ReadStatus::VALUE) {
+    for (uint8_t i = 0; i < want && i < MEMORY_SIZES[0]; i++)
+      n += snprintf(hex + n, sizeof(hex) - n, " %02X", bytes[i]);
+  }
+  hex[n] = '\0';
+  LIST_LOGI("%s0C %04X size %02X %s%s", source == ReadSource::E8 ? "" : "out ", at, 0x80 + want - 1,
+            status == ReadStatus::VALUE           ? "value"
+            : status == ReadStatus::NOT_AVAILABLE ? "not available"
+            : status == ReadStatus::BUSY          ? "busy"
+                                                  : "no answer",
+            hex);
+}
+
+// The question in flight is answered or given up, its one retry included.
+__attribute__((noinline)) void ToshibaAbClimate::memory_result_(ReadStatus status, const uint8_t *bytes) {
+  MonitorScan &s = this->scan_;
+  const uint32_t now = scan_millis();
+  s.awaiting = false;
+  if ((status == ReadStatus::BUSY || status == ReadStatus::NO_ANSWER) && !s.retried) {
+    s.retried = true;
+    s.next_ms = now + (status == ReadStatus::BUSY ? MONITOR_SCAN_A3_RETRY_MS : SNAPSHOT_RETRY_MS);
+    return;
+  }
+  // After a miss, a late answer may still be coming: a refusal names no address.
+  uint32_t wait = this->scan_quiet_() != 0 ? 0 : s.spacing_ms;
+  if (s.missed)
+    wait = std::max(wait, status != ReadStatus::NO_ANSWER       ? SECOND_ANSWER_MS
+                          : s.source == ReadSource::OUTDOOR_E8 ? LATE_ANSWER_OUTDOOR_MS
+                                                               : LATE_ANSWER_INDOOR_MS);
+  s.missed = false;
+  s.retried = false;
+  s.next_ms = now + wait;
+  s.dirty = true;
+  if (s.memory_check != MEMORY_SCANNING) {
+    this->memory_size_check_(status, bytes);
+    this->memory_load_();
+    return;
+  }
+  log_memory_line(s.source, s.memory_at, s.memory_want, status, bytes);
+  if (status == ReadStatus::VALUE)
+    s.answered++;
+  else if (status == ReadStatus::NOT_AVAILABLE)
+    s.a2++;
+  else if (status == ReadStatus::BUSY)
+    s.a3++;
+  else
+    s.timeouts++;
+  s.refused_run = status == ReadStatus::NOT_AVAILABLE ? s.refused_run + s.memory_want : 0;
+  s.silent = status == ReadStatus::NO_ANSWER ? s.silent + 1 : 0;
+  s.index++;
+  s.memory_next += s.memory_want;
+  if (s.memory_next > s.memory_last) {
+    this->scan_close_(1, nullptr);
+    this->scan_finish_list_(nullptr);
+  } else if (s.refused_run >= MEMORY_MAX_REFUSED) {
+    this->monitor_scan_abort_("256 addresses in a row not available");
+  } else if (s.silent >= SNAPSHOT_MAX_SILENT) {
+    this->monitor_scan_abort_("no answer 5 times in a row");
+  } else {
+    this->memory_load_();
+  }
+}
+#endif
 
 void ToshibaAbClimate::stop_monitor_scan() {
   if (!this->scan_.active) {
@@ -336,7 +538,7 @@ __attribute__((noinline)) void ToshibaAbClimate::scan_finish_list_(const char *w
   heap_now(free_bytes, largest);
   LIST_LOGI("end %s: asked %u, value %u, not available %u, busy %u, no answer %u, %s%s; %" PRIu32
             " s; heap %u free, %u largest block",
-            scan_name(s.kind), asked, s.answered, s.a2, s.a3, s.timeouts, why == nullptr ? "complete" : "stopped: ",
+            scan_name(s.kind, s.source), asked, s.answered, s.a2, s.a3, s.timeouts, why == nullptr ? "complete" : "stopped: ",
             why == nullptr ? "" : why, (scan_millis() - s.started_ms + 500) / 1000, free_bytes, largest);
   this->scan_log_state_("end");
 }
@@ -453,6 +655,12 @@ __attribute__((noinline)) void ToshibaAbClimate::scan_no_answer_(uint32_t now) {
     return;
   }
   s.missed = true;
+#ifdef USE_TOSHIBA_AB_MEMORY_SCAN
+  if (s.kind == ScanKind::MEMORY) {
+    this->memory_result_(ReadStatus::NO_ANSWER, nullptr);
+    return;
+  }
+#endif
   if (s.kind == ScanKind::SNAPSHOT && !s.retried) {
     s.retried = true;
     s.awaiting = false;
@@ -492,6 +700,12 @@ __attribute__((noinline)) void ToshibaAbClimate::monitor_scan_reply_(const DataF
     ESP_LOGV(SCAN_TAG, "Late or unsolicited 0x1A reply dropped (next query is 0x%02X)", s.code);
     return;
   }
+#ifdef USE_TOSHIBA_AB_MEMORY_SCAN
+  if (s.kind == ScanKind::MEMORY) {
+    this->memory_answer_(frame);
+    return;
+  }
+#endif
   if (s.source != ReadSource::MONITOR) {
     this->take_e8_answer_(frame);
     return;
@@ -568,10 +782,18 @@ __attribute__((noinline)) void ToshibaAbClimate::monitor_scan_publish_progress_(
       snprintf(text, sizeof(text), "refused: %s", s.abort_reason);
     else
       snprintf(text, sizeof(text), "aborted: %s", s.abort_reason != nullptr ? s.abort_reason : "unknown");
+#ifdef USE_TOSHIBA_AB_MEMORY_SCAN
+  } else if (s.kind == ScanKind::MEMORY) {
+    const char *prefix = s.source == ReadSource::E8 ? "" : "out ";
+    if (s.memory_check != MEMORY_SCANNING)
+      snprintf(text, sizeof(text), "%s0C about %" PRIu32 " s", prefix, this->memory_estimate_s_());
+    else
+      snprintf(text, sizeof(text), "%s0C %04X/%04X", prefix, s.memory_at, s.memory_last);
+#endif
   } else if (s.kind == ScanKind::MONITOR) {
     snprintf(text, sizeof(text), "0x%02X/0x%02X", s.awaiting ? s.code : s.first, s.last);
   } else {
-    snprintf(text, sizeof(text), "%s %u/%u", s.kind == ScanKind::SNAPSHOT ? "snapshot" : scan_name(s.kind) + 5,
+    snprintf(text, sizeof(text), "%s %u/%u", s.kind == ScanKind::SNAPSHOT ? "snapshot" : scan_name(s.kind, s.source) + 5,
              s.index + 1u, s.total);
   }
   this->scan_progress_->publish_state(text);
@@ -741,7 +963,12 @@ __attribute__((noinline)) bool ToshibaAbClimate::monitor_scan_tick_(uint32_t now
       if (!bus_can_send) {
     return false;
   }
-  this->send_sensor_query(s.code, s.source);
+#ifdef USE_TOSHIBA_AB_MEMORY_SCAN
+  if (s.kind == ScanKind::MEMORY)
+    this->send_memory_query_();
+  else
+#endif
+    this->send_sensor_query(s.code, s.source);
   s.awaiting = true;
   s.query_ms = now;
   this->monitor_scan_publish_progress_();

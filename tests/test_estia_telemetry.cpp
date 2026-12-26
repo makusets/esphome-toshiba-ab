@@ -6787,6 +6787,7 @@ static void hm_classic_reply_checks() {
 #include "test_bus_sim.h"
 #include "test_watch_snapshot.h"
 #include "test_scan_pause.h"
+#include "test_memory_scan.h"
 
 int main() {
   zone_mode_capability_checks();
@@ -6866,6 +6867,7 @@ int main() {
   bus_sim::snapshot_checks();
   bus_sim::scan_pause_all_checks();
   bus_sim::dn_scan_checks();
+  bus_sim::memory_checks();
   // What the board does is the same whichever framing it transmits in.
   test_hm_transmit_framing = true;
   hm_registration_checks();
