@@ -93,6 +93,19 @@ static const char *scan_name(ScanKind kind) {
   return kind == ScanKind::SNAPSHOT ? "snapshot scan" : kind == ScanKind::E8 ? "scan E8" : "scan outdoor E8";
 }
 
+// The scan's name in its break lines.
+const char *ToshibaAbClimate::scan_title_() const {
+  return this->scan_.kind == ScanKind::MONITOR ? "scan monitor" : scan_name(this->scan_.kind);
+}
+
+// How many questions are still to be asked.
+uint16_t ToshibaAbClimate::scan_left_() const {
+  const MonitorScan &s = this->scan_;
+  if (s.kind == ScanKind::MONITOR)
+    return s.last - s.code + 1;
+  return s.total - s.index;
+}
+
 static void heap_now(unsigned &free_bytes, unsigned &largest) {
 #ifdef USE_ESP8266
   free_bytes = ESP.getFreeHeap();
@@ -241,12 +254,16 @@ void ToshibaAbClimate::start_scan_(ScanKind kind) {
   s.answered = s.a2 = s.a3 = s.timeouts = s.other = 0;
   s.started_ms = now;
   s.dirty = true;
+#ifdef USE_TOSHIBA_AB_SCAN_PAUSE
+  s.paused = false;
+  s.running_ms = now;
+#endif
   if (kind == ScanKind::MONITOR) {
     s.source = ReadSource::MONITOR;
     s.code = s.first;
     s.index = 0;
     s.total = s.last - s.first + 1;
-    s.next_ms = now + s.spacing_ms;
+    s.next_ms = now + (this->scan_quiet_() != 0 ? 0 : s.spacing_ms);
     // Regular polling is paused until the scan ends: drop what it had queued.
     this->pending_head_ = 0;
     this->pending_count_ = 0;
@@ -310,8 +327,12 @@ __attribute__((noinline)) void ToshibaAbClimate::scan_finish_list_(const char *w
 // The scan is over (s.end says how): polling resumes.
 void ToshibaAbClimate::scan_close_(uint8_t end, const char *why) {
   MonitorScan &s = this->scan_;
+  if (this->scan_holds_queue_())  // a break leaves TA to the normal polling
+    this->intake_air_good_ms_ = millis() - s.ta_age_ms;
   s.active = false;
-  this->intake_air_good_ms_ = millis() - s.ta_age_ms;
+#ifdef USE_TOSHIBA_AB_SCAN_PAUSE
+  s.paused = false;
+#endif
   if (s.awaiting) {
     s.awaiting = false;
     this->sensor_query_outstanding_ = false;
@@ -352,10 +373,16 @@ void ToshibaAbClimate::monitor_scan_finish_code_(uint32_t now, bool busy, bool a
     }
     s.index++;
     s.code++;
-    s.next_ms = now + s.spacing_ms;
+    uint32_t wait = this->scan_quiet_() != 0 ? 0 : s.spacing_ms;
+    if (s.missed)  // only set with quiet_time or max_pause
+      wait = std::max(wait, LATE_ANSWER_INDOOR_MS);
+    s.missed = false;
+    s.next_ms = now + wait;
     return;
   }
-  uint32_t gap = s.kind != ScanKind::SNAPSHOT ? s.spacing_ms : busy ? SNAPSHOT_RETRY_MS : 0;
+  uint32_t gap = s.kind != ScanKind::SNAPSHOT ? (this->scan_quiet_() != 0 ? 0 : s.spacing_ms)
+                 : busy                       ? SNAPSHOT_RETRY_MS
+                                              : 0;
   if (s.missed)
     gap = std::max(gap, answered ? SECOND_ANSWER_MS
                         : s.source == ReadSource::OUTDOOR_E8 ? LATE_ANSWER_OUTDOOR_MS
@@ -395,6 +422,12 @@ __attribute__((noinline)) void ToshibaAbClimate::scan_no_answer_(uint32_t now) {
   MonitorScan &s = this->scan_;
   if (s.kind == ScanKind::MONITOR) {
     s.timeouts++;
+    // With no spacing, or a break next, a late answer needs its own wait.
+#ifdef USE_TOSHIBA_AB_SCAN_PAUSE
+    s.missed = this->scan_quiet_() != 0 || this->scan_max_pause_ms_ != 0;
+#else
+    s.missed = this->scan_quiet_() != 0;
+#endif
     if (s.retried)
       SCAN_LOGI("SCAN code=0x%02X result=timeout ms=%" PRIu32 " retried=1", s.code, now - s.query_ms);
     else
@@ -505,6 +538,12 @@ __attribute__((noinline)) void ToshibaAbClimate::monitor_scan_publish_progress_(
     return;
   const MonitorScan &s = this->scan_;
   char text[48];
+#ifdef USE_TOSHIBA_AB_SCAN_PAUSE
+  if (s.active && s.paused) {
+    this->scan_progress_->publish_state("waiting");
+    return;
+  }
+#endif
   if (!s.active) {
     if (s.end == 1)
       snprintf(text, sizeof(text), "done: %u answered", s.answered);
@@ -521,19 +560,21 @@ __attribute__((noinline)) void ToshibaAbClimate::monitor_scan_publish_progress_(
   this->scan_progress_->publish_state(text);
 }
 
-#ifdef USE_TOSHIBA_AB_SNAPSHOT
-// May a snapshot's question go now? Quiet is counted from the last byte heard,
+#ifdef TOSHIBA_AB_QUIET_SEND
+// May a question with its own quiet time go now? Quiet is counted from the last byte heard,
 // not the last complete frame, and a little at random is added for each
 // question, so two boards don't keep starting together.
-bool ToshibaAbClimate::snapshot_bus_free_(bool rx_pending) const {
+bool ToshibaAbClimate::quiet_bus_free_(bool rx_pending) const {
   const uint32_t now = millis();
   if (rx_pending || this->data_reader.half_received() || this->is_initial_frame_send_block_active_(now) ||
       this->is_master_keepalive_silence_active_(now))
     return false;
-  const uint32_t quiet = this->snapshot_quiet_ms_ + this->scan_.jitter_ms;
+  const uint32_t quiet = this->scan_quiet_() + this->scan_.jitter_ms;
   return now - this->last_rx_byte_ms_ >= quiet && now - this->last_sent_frame_millis_ >= quiet;
 }
+#endif
 
+#ifdef USE_TOSHIBA_AB_SNAPSHOT
 // From loop(): the switch's turns, the first not before 2 minutes after boot.
 __attribute__((noinline)) void ToshibaAbClimate::snapshot_tick_(uint32_t now) {
   if (this->snapshot_switch_ == nullptr || !this->snapshot_switch_->state) {
@@ -558,6 +599,40 @@ __attribute__((noinline)) void ToshibaAbClimate::snapshot_tick_(uint32_t now) {
 }
 
 void ToshibaAbClimate::start_snapshot() { this->start_scan_(ScanKind::SNAPSHOT); }
+#endif
+
+#ifdef USE_TOSHIBA_AB_SCAN_PAUSE
+// max_pause: the queue runs normally until a break is over, then the scan goes
+// on where it was. True while the break lasts.
+__attribute__((noinline)) bool ToshibaAbClimate::scan_break_tick_(uint32_t now) {
+  MonitorScan &s = this->scan_;
+  const uint32_t so_far = now - s.paused_ms;
+  if (so_far < SCAN_BREAK_MS ||
+      ((this->pending_count_ != 0 || this->sensor_query_outstanding_) && so_far < SCAN_BREAK_LIMIT_MS))
+    return true;
+  s.ta_age_ms = this->intake_air_age_ms_();  // before the queue is held: the real age
+  s.paused = false;
+  s.running_ms = now;
+  s.next_ms = now;
+  s.dirty = true;
+  if (s.kind == ScanKind::MONITOR)
+    SCAN_LOGI("%s: carrying on after %" PRIu32 " s", this->scan_title_(), (so_far + 500) / 1000);
+  else
+    LIST_LOGI("%s: carrying on after %" PRIu32 " s", this->scan_title_(), (so_far + 500) / 1000);
+  return false;
+}
+
+__attribute__((noinline)) void ToshibaAbClimate::scan_break_begin_(uint32_t now) {
+  MonitorScan &s = this->scan_;
+  this->intake_air_good_ms_ = millis() - s.ta_age_ms;
+  s.paused = true;
+  s.paused_ms = now;
+  if (s.kind == ScanKind::MONITOR)
+    SCAN_LOGI("%s: waiting %" PRIu32 " s for normal polling", this->scan_title_(), SCAN_BREAK_MS / 1000);
+  else
+    LIST_LOGI("%s: waiting %" PRIu32 " s for normal polling", this->scan_title_(), SCAN_BREAK_MS / 1000);
+  this->monitor_scan_publish_progress_();
+}
 #endif
 
 // From loop(), every iteration. Aborts, times the reply out, sends the next
@@ -594,6 +669,10 @@ __attribute__((noinline)) bool ToshibaAbClimate::monitor_scan_tick_(uint32_t now
     s.mode = this->mode;
     s.setpoint = this->target_temperature;
   }
+#ifdef USE_TOSHIBA_AB_SCAN_PAUSE
+  if (s.paused && this->scan_break_tick_(now))
+    return false;
+#endif
   if (s.awaiting) {
     const uint32_t timeout = s.kind == ScanKind::SNAPSHOT ? SNAPSHOT_REPLY_TIMEOUT_MS : s.reply_timeout_ms;
     if (now - s.query_ms >= timeout)
@@ -607,6 +686,13 @@ __attribute__((noinline)) bool ToshibaAbClimate::monitor_scan_tick_(uint32_t now
   // A question that was out when a list scan began: the 1 s timer gives it up.
   if (this->sensor_query_outstanding_ || static_cast<int32_t>(now - s.next_ms) < 0)
     return false;
+#ifdef USE_TOSHIBA_AB_SCAN_PAUSE
+  if (this->scan_max_pause_ms_ != 0 && s.kind != ScanKind::SNAPSHOT && now - s.running_ms >= this->scan_max_pause_ms_ &&
+      this->scan_left_() >= SCAN_BREAK_MIN_LEFT) {
+    this->scan_break_begin_(now);
+    return false;
+  }
+#endif
   if (s.kind == ScanKind::MONITOR && s.code == MONITOR_CODE_CLEAR_CHECK_CODE) {
     // Selecting 0xFF clears the outdoor unit's check code: it is a command,
     // so it is never sent, even when last_code asks for it.
@@ -617,9 +703,9 @@ __attribute__((noinline)) bool ToshibaAbClimate::monitor_scan_tick_(uint32_t now
   if (!this->write_queue_.empty() || !this->raw_write_queue_.empty() || this->last_unconfirmed_command_.has_value() ||
       this->restore_in_flight_)
     return false;  // commands and the temperature report go first
-#ifdef USE_TOSHIBA_AB_SNAPSHOT
-  if (s.kind == ScanKind::SNAPSHOT) {
-    if (!this->snapshot_bus_free_(rx_pending))
+#ifdef TOSHIBA_AB_QUIET_SEND
+  if (this->scan_quiet_() != 0) {
+    if (!this->quiet_bus_free_(rx_pending))
       return false;
     s.jitter_ms = random_uint32() % (SNAPSHOT_JITTER_MS + 1);  // for the next one
   } else
@@ -631,15 +717,17 @@ __attribute__((noinline)) bool ToshibaAbClimate::monitor_scan_tick_(uint32_t now
   s.awaiting = true;
   s.query_ms = now;
   this->monitor_scan_publish_progress_();
-  return s.kind == ScanKind::SNAPSHOT;
+  return this->scan_quiet_() != 0;
 }
 
-#ifdef USE_TOSHIBA_AB_SNAPSHOT
-// The engine's part of loop() with a snapshot, out of line to keep that frame
+#ifdef TOSHIBA_AB_QUIET_SEND
+// The engine's part of loop() with a quiet time, out of line to keep that frame
 // small. True when loop() is to write now: the bus is free by the usual rules,
-// or a snapshot's question is waiting, which has its own, shorter, quiet time.
+// or a question is waiting that has its own, shorter, quiet time.
 __attribute__((noinline)) bool ToshibaAbClimate::scan_step_(bool bus_can_send, bool rx_pending) {
+#ifdef USE_TOSHIBA_AB_SNAPSHOT
   this->snapshot_tick_(millis());
+#endif
   const bool question = this->monitor_scan_tick_(scan_millis(), bus_can_send, rx_pending);
   return question || bus_can_send;
 }

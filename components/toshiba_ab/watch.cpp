@@ -62,7 +62,7 @@ __attribute__((noinline)) void ToshibaAbClimate::watch_tick_(uint32_t now) {
     this->watch_next_ms_ = now;
   }
 #ifdef USE_TOSHIBA_AB_MONITOR_SCAN
-  if (this->scan_.active) {  // the queue is paused: carry on where it stopped
+  if (this->scan_holds_queue_()) {  // the queue is paused: carry on where it stopped
     this->watch_next_ms_ = now;
     return;
   }

@@ -127,6 +127,23 @@ with tempfile.TemporaryDirectory(prefix="monitor-config-", dir=work) as temp:
         except subprocess.CalledProcessError:
             continue
         raise AssertionError(f"monitor_scan accepted {bad}")
+    # quiet_time and max_pause: absent means no define and no setter; given, each
+    # is passed through and builds only its own code.
+    for index, options, ms, define in ((11, {}, None, None),
+                                       (14, {"quiet_time": "250ms"}, "set_monitor_scan_quiet_time(250)", "SCAN_QUIET"),
+                                       (15, {"max_pause": "100s"}, "set_monitor_scan_max_pause(100000)", "SCAN_PAUSE")):
+        source = generate(temp, index, {"frame_format": "hm", "monitor_scan": {"button": "Scan", **options}})
+        defines = (temp / f"build-{index}/src/esphome/core/defines.h").read_text()
+        for name in ("SCAN_QUIET", "SCAN_PAUSE"):
+            assert (f"#define USE_TOSHIBA_AB_{name}" in defines) == (name == define), (options, name)
+        assert ms is None or ms in source
+        assert ms is not None or ("set_monitor_scan_quiet" not in source and "set_monitor_scan_max" not in source)
+    for bad in ({"quiet_time": "200ms"}, {"quiet_time": "600ms"}, {"max_pause": "59s"}, {"max_pause": "121s"}):
+        try:
+            generate(temp, 16, {"frame_format": "hm", "monitor_scan": {"button": "Scan", **bad}})
+        except subprocess.CalledProcessError:
+            continue
+        raise AssertionError(f"monitor_scan accepted {bad}")
     # functions: absent emits nothing (no define, no setters); present builds
     # the switches, the resend interval and the percentage sensor.
     source = generate(temp, 20, {"frame_format": "hm"})

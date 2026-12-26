@@ -87,6 +87,7 @@ CONF_MONITOR_SCAN = "monitor_scan"
 CONF_WATCH = "watch"
 CONF_SNAPSHOT = "snapshot"
 CONF_QUIET_TIME = "quiet_time"
+CONF_MAX_PAUSE = "max_pause"
 CONF_BUTTON = "button"
 CONF_STOP_BUTTON = "stop_button"
 CONF_E8_BUTTON = "e8_button"
@@ -511,6 +512,13 @@ def _validate_wall_mounted_louvre(config):
     return config
 
 
+# The bus quiet before a scan's or snapshot's own question. The wired remote
+# waits up to 180 ms before it talks: not near that.
+_QUIET_TIME = cv.All(
+    cv.positive_time_period_milliseconds,
+    cv.Range(min=cv.TimePeriod(milliseconds=250), max=cv.TimePeriod(milliseconds=500)))
+
+
 def _monitor_scan_schema(value):
     value = cv.Schema(
         {
@@ -543,6 +551,14 @@ def _monitor_scan_schema(value):
             cv.Optional(CONF_SPACING, default="1s"): cv.All(
                 cv.positive_time_period_milliseconds,
                 cv.Range(min=cv.TimePeriod(seconds=1), max=cv.TimePeriod(seconds=60)),
+            ),
+            # The snapshot's sending rule instead of spacing: this much quiet since the last
+            # byte, plus a random 0 to 50 ms.
+            cv.Optional(CONF_QUIET_TIME): _QUIET_TIME,
+            # After this long, normal polling runs for a minute, then the scan carries on.
+            cv.Optional(CONF_MAX_PAUSE): cv.All(
+                cv.positive_time_period_milliseconds,
+                cv.Range(min=cv.TimePeriod(seconds=60), max=cv.TimePeriod(seconds=120)),
             ),
             cv.Optional(CONF_FIRST_CODE, default=0x00): cv.hex_uint8_t,
             # 0xFF clears the outdoor unit's check code: skipped even if asked for.
@@ -603,11 +619,7 @@ SNAPSHOT_SCHEMA = cv.All(cv.Schema({
     ),
     cv.Optional(CONF_INTERVAL, default="60min"): cv.All(
         cv.positive_time_period_milliseconds, cv.Range(min=cv.TimePeriod(minutes=60), max=cv.TimePeriod(hours=24))),
-    # The bus quiet before each of the snapshot's own questions. The wired remote
-    # waits up to 180 ms before it talks: not near that.
-    cv.Optional(CONF_QUIET_TIME, default="500ms"): cv.All(
-        cv.positive_time_period_milliseconds,
-        cv.Range(min=cv.TimePeriod(milliseconds=250), max=cv.TimePeriod(milliseconds=500))),
+    cv.Optional(CONF_QUIET_TIME, default="500ms"): _QUIET_TIME,
     **READ_LISTS,
 }), _has_trigger, _some_read_list)
 
@@ -1307,6 +1319,12 @@ async def to_code(config):
         for key, source in E8_SCAN_BUTTONS.items():
             if key in scan:
                 await button.new_button(scan[key], var, getattr(ReadSource, source))
+        if CONF_QUIET_TIME in scan:
+            cg.add_define("USE_TOSHIBA_AB_SCAN_QUIET")
+            cg.add(var.set_monitor_scan_quiet_time(scan[CONF_QUIET_TIME].total_milliseconds))
+        if CONF_MAX_PAUSE in scan:
+            cg.add_define("USE_TOSHIBA_AB_SCAN_PAUSE")
+            cg.add(var.set_monitor_scan_max_pause(scan[CONF_MAX_PAUSE].total_milliseconds))
         if CONF_PROGRESS in scan:
             progress = await text_sensor.new_text_sensor(scan[CONF_PROGRESS])
             cg.add(var.set_monitor_scan_progress(progress))

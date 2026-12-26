@@ -1448,7 +1448,7 @@ MonitorBackoff *ToshibaAbClimate::monitor_backoff_(uint8_t id, ReadSource source
 bool ToshibaAbClimate::enqueue_sensor_query_(uint8_t id, ReadSource source) {
   if (this->read_only_) return false;
 #ifdef USE_TOSHIBA_AB_MONITOR_SCAN
-  if (this->scan_.active) return false;  // regular polling is paused during a scan
+  if (!this->scan_queue_open_()) return false;  // regular polling is paused during a scan
 #endif
   if (source != ReadSource::MONITOR && this->e8_refused_()) return false;
   // 0xFF clears the outdoor unit's check code on an HM bus: never poll it.
@@ -1635,7 +1635,7 @@ void ToshibaAbClimate::drain_sensor_query_queue_() {
   if (this->sensor_query_outstanding_) return;
   if (this->pending_count_ == 0) return;
 #ifdef USE_TOSHIBA_AB_MONITOR_SCAN
-  if (this->scan_.active) return;
+  if (this->scan_holds_queue_()) return;
 #endif
   if (this->write_queue_.size() >= WRITE_QUEUE_THROTTLE) return;
   // Before registration send_command() drops it: it waits in the queue.
@@ -2976,7 +2976,7 @@ void ToshibaAbClimate::update_estia_first_gen_fault_(uint8_t code) {
 // the last reading stays as old as it was when the scan began.
 uint32_t ToshibaAbClimate::intake_air_age_ms_() const {
 #ifdef USE_TOSHIBA_AB_MONITOR_SCAN
-  if (this->scan_.active)
+  if (this->scan_holds_queue_())
     return this->scan_.ta_age_ms;
 #endif
   return millis() - this->intake_air_good_ms_;
@@ -3192,7 +3192,7 @@ void ToshibaAbClimate::process_received_data(const struct DataFrame *frame) {
         case OPCODE_SENSOR_VALUE:
             // sensor value received from master
 #ifdef USE_TOSHIBA_AB_MONITOR_SCAN
-          if (this->scan_.active) {  // a running monitor scan owns every 0x1A reply
+          if (this->scan_holds_queue_()) {  // a running monitor scan owns every 0x1A reply
             this->monitor_scan_reply_(frame);
             break;
           }
@@ -4296,7 +4296,7 @@ void ToshibaAbClimate::loop() {
                             (this->data_reader.frame_format() != FrameFormat::TU2C ||
                              this->has_tu2c_quiet_time_elapsed_(now));
 
-#ifdef USE_TOSHIBA_AB_SNAPSHOT
+#ifdef TOSHIBA_AB_QUIET_SEND
   const bool write_now = this->scan_step_(bus_can_send, rx_pending);
 #else
 #ifdef USE_TOSHIBA_AB_MONITOR_SCAN
@@ -4559,7 +4559,7 @@ void ToshibaAbClimate::loop() {
 #endif
     if (byte >= 0) {
       bytes_read++;
-#ifdef USE_TOSHIBA_AB_SNAPSHOT
+#ifdef TOSHIBA_AB_QUIET_SEND
       this->last_rx_byte_ms_ = millis();
 #endif
 

@@ -13,6 +13,10 @@
 #ifdef USE_TOSHIBA_AB_FUNCTIONS
 #include "esphome/core/preferences.h"
 #endif
+// A scan's or snapshot's question goes after its own short quiet time.
+#if defined(USE_TOSHIBA_AB_SNAPSHOT) || defined(USE_TOSHIBA_AB_SCAN_QUIET)
+#define TOSHIBA_AB_QUIET_SEND
+#endif
 // Reads that only go to the log: watch.cpp, monitor_scan.cpp.
 #if defined(USE_TOSHIBA_AB_MONITOR_SCAN) || defined(USE_TOSHIBA_AB_WATCH)
 #define TOSHIBA_AB_READ_LINES
@@ -628,6 +632,13 @@ static constexpr uint8_t MONITOR_CODE_CLEAR_CHECK_CODE = 0xFF;
 // monitor_scan: one query per code, none closer than MONITOR_QUERY_SPACING_MS.
 static constexpr uint32_t MONITOR_SCAN_REPLY_TIMEOUT_MS = 5000;
 static constexpr uint32_t MONITOR_SCAN_A3_RETRY_MS = 10000;
+#ifdef USE_TOSHIBA_AB_SCAN_PAUSE
+// max_pause: how long normal polling then runs, the longest it may take to ask
+// what is still queued after that, and the fewest questions worth a break.
+static constexpr uint32_t SCAN_BREAK_MS = 60000;
+static constexpr uint32_t SCAN_BREAK_LIMIT_MS = 90000;
+static constexpr uint16_t SCAN_BREAK_MIN_LEFT = 10;
+#endif
 #ifdef TOSHIBA_AB_SCAN_TEST_CLOCK
 // Host tests only: a simulated clock and a copy of every scan log line.
 extern uint32_t g_scan_clock_ms;
@@ -1727,6 +1738,14 @@ class ToshibaAbClimate : public Component, public uart::UARTDevice, public clima
   void stop_monitor_scan();
   // Every number 00 to FE of indoor or outdoor E8.
   void start_e8_scan(ReadSource source);
+#ifdef USE_TOSHIBA_AB_SCAN_QUIET
+  // quiet_time: the snapshot's sending rule for monitor_scan's scans.
+  void set_monitor_scan_quiet_time(uint32_t ms) { scan_quiet_ms_ = ms; }
+#endif
+#ifdef USE_TOSHIBA_AB_SCAN_PAUSE
+  // max_pause: after this long, normal polling runs for a minute.
+  void set_monitor_scan_max_pause(uint32_t ms) { scan_max_pause_ms_ = ms; }
+#endif
 #endif
 #ifdef USE_TOSHIBA_AB_SNAPSHOT
   // snapshot: now and then the listed numbers, as fast as the bus allows.
@@ -2051,7 +2070,51 @@ class ToshibaAbClimate : public Component, public uart::UARTDevice, public clima
     uint32_t spacing_ms{MONITOR_QUERY_SPACING_MS};
     climate::ClimateMode mode{climate::CLIMATE_MODE_OFF};  // as last logged
     float setpoint{NAN};
+#ifdef USE_TOSHIBA_AB_SCAN_PAUSE
+    bool paused{false};        // max_pause: normal polling runs meanwhile
+    uint32_t running_ms{0};    // the start, or the end of the last break
+    uint32_t paused_ms{0};     // when this break began
+#endif
   } scan_;
+#ifdef USE_TOSHIBA_AB_SCAN_QUIET
+  uint32_t scan_quiet_ms_{0};  // 0: the usual quiet time and spacing
+#endif
+#ifdef USE_TOSHIBA_AB_SCAN_PAUSE
+  uint32_t scan_max_pause_ms_{0};  // 0: no breaks
+  bool scan_break_tick_(uint32_t now);
+  void scan_break_begin_(uint32_t now);
+#endif
+  uint16_t scan_left_() const;
+  const char *scan_title_() const;
+  // Regular polling is held: a scan is running, and not on a break.
+  bool scan_holds_queue_() const {
+#ifdef USE_TOSHIBA_AB_SCAN_PAUSE
+    return this->scan_.active && !this->scan_.paused;
+#else
+    return this->scan_.active;
+#endif
+  }
+  // May a question join the queue now? With max_pause also while the queue is
+  // held, so that what came due meanwhile is asked in the next break.
+  bool scan_queue_open_() const {
+#ifdef USE_TOSHIBA_AB_SCAN_PAUSE
+    if (this->scan_max_pause_ms_ != 0 && this->scan_.kind != ScanKind::SNAPSHOT)
+      return true;
+#endif
+    return !this->scan_.active;
+  }
+  // The quiet time before the running scan's question; 0: the usual rules.
+  uint32_t scan_quiet_() const {
+#ifdef USE_TOSHIBA_AB_SNAPSHOT
+    if (this->scan_.kind == ScanKind::SNAPSHOT)
+      return this->snapshot_quiet_ms_;
+#endif
+#ifdef USE_TOSHIBA_AB_SCAN_QUIET
+    return this->scan_quiet_ms_;
+#else
+    return 0;
+#endif
+  }
   text_sensor::TextSensor *scan_progress_{nullptr};
   bool scan_fault_() const;
   bool scan_not_registered_() const;
@@ -2076,11 +2139,13 @@ class ToshibaAbClimate : public Component, public uart::UARTDevice, public clima
   uint32_t snapshot_interval_ms_{3600000};
   uint32_t snapshot_quiet_ms_{500};
   uint32_t snapshot_turn_ms_{0};
-  uint32_t last_rx_byte_ms_{0};
   bool hourly_on_{false};
   bool hourly_first_{false};
-  bool snapshot_bus_free_(bool rx_pending) const;
   void snapshot_tick_(uint32_t now);
+#endif
+#ifdef TOSHIBA_AB_QUIET_SEND
+  uint32_t last_rx_byte_ms_{0};
+  bool quiet_bus_free_(bool rx_pending) const;
   bool scan_step_(bool bus_can_send, bool rx_pending);
 #endif
 

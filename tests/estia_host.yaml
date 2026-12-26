@@ -52,6 +52,9 @@ climate:
       button: Scan Monitor Codes
       stop_button: Stop Monitor Scan
       progress: Monitor Scan Progress
+      # Built into the host tree; the tests set their own values.
+      quiet_time: 250ms
+      max_pause: 100s
   # Builds the function switches and the percentage sensor for the Normal/HM tests.
   - platform: toshiba_ab
     name: HM Functions
