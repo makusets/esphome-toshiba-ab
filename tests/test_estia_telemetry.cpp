@@ -3,6 +3,8 @@
 #include "esphome/components/host/preferences.h"
 #include "esphome/components/template/number/template_number.h"
 #include <cassert>
+#include <csignal>
+#include <unistd.h>
 #include <functional>
 #include <array>
 #include <cmath>
@@ -6794,6 +6796,7 @@ static void hm_classic_reply_checks() {
 #include "test_gaps.h"
 
 int main() {
+  setup_sim_seed();
   zone_mode_capability_checks();
   new (&App) Application();
   host::setup_preferences();

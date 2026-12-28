@@ -11,9 +11,33 @@ extern "C" uint32_t __wrap__ZN7esphome6millisEv() { return g_sim_on ? g_sim_ms :
 extern "C" uint64_t __real__ZN7esphome9millis_64Ev();
 extern "C" uint64_t __wrap__ZN7esphome9millis_64Ev() { return g_sim_on ? g_sim_ms : __real__ZN7esphome9millis_64Ev(); }
 // random_uint32() too: the scans' send jitter and the scheduler's first delays.
-// Seeded for each simulated board, so a run can be repeated. Left to chance, a
-// ping now and then starts in the very millisecond the board does.
+// Seeded for each simulated board, so a run can be repeated. SIM_SEED overrides
+// the seed. With some seeds a ping starts in the very millisecond the board
+// does, which fails a collision check.
+static uint32_t g_sim_seed = 0x2545F491;
 static uint32_t g_sim_random = 0;
+static char g_sim_seed_line[64];
+// A failed assert: say which seed, then die as before. Only async-signal-safe calls.
+extern "C" void print_sim_seed(int signal_number) {
+  const ssize_t written = write(2, g_sim_seed_line, strlen(g_sim_seed_line));
+  (void) written;
+  signal(signal_number, SIG_DFL);
+  raise(signal_number);
+}
+static void setup_sim_seed() {
+  if (const char *text = getenv("SIM_SEED")) {
+    char *end = nullptr;
+    g_sim_seed = static_cast<uint32_t>(strtoul(text, &end, 0));
+    // xorshift never leaves zero.
+    if (end == text || *end != '\0' || g_sim_seed == 0) {
+      std::cerr << "SIM_SEED must be a number other than 0, got \"" << text << "\"" << std::endl;
+      std::exit(2);
+    }
+  }
+  snprintf(g_sim_seed_line, sizeof(g_sim_seed_line), "Simulator seed: SIM_SEED=0x%08X\n", g_sim_seed);
+  signal(SIGABRT, print_sim_seed);
+  signal(SIGSEGV, print_sim_seed);
+}
 extern "C" uint32_t __real__ZN7esphome13random_uint32Ev();
 extern "C" uint32_t __wrap__ZN7esphome13random_uint32Ev() {
   if (!g_sim_on) return __real__ZN7esphome13random_uint32Ev();
@@ -33,7 +57,7 @@ struct Clock {
   Clock() {
     g_sim_on = true;
     g_sim_ms = 10000000;
-    g_sim_random = 0x2545F491;
+    g_sim_random = g_sim_seed;
     g_scan_clock_ms = g_sim_ms;
   }
   ~Clock() { g_sim_on = false; }

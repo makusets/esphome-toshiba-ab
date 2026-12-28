@@ -149,7 +149,8 @@ Command ACK checks send a `0x11` command through the queue and confirm that both
 the two-byte `80 A1` and four-byte `80 A1 00 4C` replies complete it.
 
 Bus simulator checks (`tests/test_bus_sim.h`) run the board's `loop()` in simulated time (the runner links
-with `-Wl,--wrap` to replace `millis()` and `random_uint32()`, which is seeded so a run can be repeated): bytes arrive at 2400 baud, the board's own writes block and echo,
+with `-Wl,--wrap` to replace `millis()` and `random_uint32()`, which is seeded so a run can be repeated; `SIM_SEED=<number>` overrides the seed, and a failing run prints the
+one it used): bytes arrive at 2400 baud, the board's own writes block and echo,
 and the unit answers what it is asked. They check that questions queued before registration stay queued and
 are each asked once afterwards, with the announce ACK and without it.
 
