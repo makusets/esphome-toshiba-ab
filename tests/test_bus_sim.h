@@ -4,10 +4,12 @@
 // test_estia_telemetry.cpp after test_e8_reads.h.
 #pragma once
 
-static bool g_sim_on = false;
+static bool g_sim_on = false;  // simulated time: millis(), millis_64() (the scheduler's)
 static uint32_t g_sim_ms = 0;
 extern "C" uint32_t __real__ZN7esphome6millisEv();
 extern "C" uint32_t __wrap__ZN7esphome6millisEv() { return g_sim_on ? g_sim_ms : __real__ZN7esphome6millisEv(); }
+extern "C" uint64_t __real__ZN7esphome9millis_64Ev();
+extern "C" uint64_t __wrap__ZN7esphome9millis_64Ev() { return g_sim_on ? g_sim_ms : __real__ZN7esphome9millis_64Ev(); }
 // random_uint32() too: the scans' send jitter and the scheduler's first delays.
 // Seeded for each simulated board, so a run can be repeated. Left to chance, a
 // ping now and then starts in the very millisecond the board does.
@@ -129,6 +131,7 @@ struct Board : Clock, TestEstia {
   std::map<std::pair<int, int>, unsigned> attempts;
   std::function<void(const std::vector<uint8_t> &)> on_other;  // any other frame the board sent
   bool pings{true};
+  bool scheduled{false};  // setup()'s timers, run by ESPHome's scheduler, not by step()
   size_t deepest_queue{0};
   unsigned collisions{0};
   struct Polled {
@@ -163,6 +166,16 @@ struct Board : Clock, TestEstia {
   ~Board() { g_scan_log_capture = nullptr; }
 
   uint32_t elapsed() const { return g_sim_ms - start_ms; }
+  // Through the real setup(), then registered and past the listen window like
+  // any other Board. step() leaves the ticking to the scheduler.
+  void start_scheduled() {
+    scheduled = true;
+    setup();
+    boot_millis_ = g_sim_ms - 3600000u;
+    announce_ack_received_ = true;
+    mode = climate::CLIMATE_MODE_HEAT;  // whatever setup() restored
+    target_temperature = 18.0f;
+  }
   void booting() {
     boot_millis_ = g_sim_ms;
     announce_ack_received_ = false;
@@ -238,9 +251,11 @@ struct Board : Clock, TestEstia {
       f();
     }
     if (pings && t % 5000 == 0) transmit(classic(unit_address, 0xFE, 0x10, {0x80, 0x8A}));
-    if (t % 1000 == 0) sensor_query_timeout_tick_();
-    if (t % 2000 == 0) registration_tick_();
-    if (t % 30000 == 10000) send_regular_remote_temperature_();
+    if (!scheduled) {
+      if (t % 1000 == 0) sensor_query_timeout_tick_();
+      if (t % 2000 == 0) registration_tick_();
+      if (t % 30000 == 10000) send_regular_remote_temperature_();
+    }
     for (auto &p : polled) {
       if (int32_t(g_sim_ms - p->next) >= 0) {
         enqueue_sensor_query_(p->q.number, p->q.source);
@@ -252,7 +267,10 @@ struct Board : Clock, TestEstia {
       last_byte_ms = uint32_t(wire.begin()->first / 1000);
       wire.erase(wire.begin());
     }
-    if (t % LOOP_MS == 0) loop();
+    if (t % LOOP_MS == 0) {
+      if (scheduled) App.scheduler.call(millis());
+      loop();
+    }
     deepest_queue = std::max<size_t>(deepest_queue, pending_count_);
   }
 

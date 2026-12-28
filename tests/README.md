@@ -153,6 +153,11 @@ with `-Wl,--wrap` to replace `millis()` and `random_uint32()`, which is seeded s
 and the unit answers what it is asked. They check that questions queued before registration stay queued and
 are each asked once afterwards, with the announce ACK and without it.
 
+Timer checks (`tests/test_scheduler.h`) call the real `setup()` and let ESPHome's scheduler fire its timers in
+the same simulated time (`millis_64()` is replaced too): the repeated announce, the periodic temperature report,
+the query timeout, the setting-mode guard clearing, the night operation re-send and the setpoint correction.
+Every interval starts after a random delay of up to half of it, at most 5 s.
+
 `watch:` checks (`tests/test_watch_snapshot.h`) verify every number of all three sources once per interval,
 spread out, the log lines for a value, `A2`, `A3` and no answer, one question for a number that is also a
 sensor, and nothing with the switch off. `tests/test_read_list_config.py` checks the YAML options of

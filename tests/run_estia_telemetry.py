@@ -29,6 +29,7 @@ with tempfile.TemporaryDirectory(prefix="estia-tests-") as temp:
         objects = list(pool.map(compile_source, enumerate(sources)))
     binary = str(Path(temp) / "test_estia_telemetry")
     subprocess.run(["g++", "-pthread", "-Wl,--gc-sections", "-Wl,--wrap=_ZN7esphome6millisEv", "-Wl,--wrap=_ZN7esphome13random_uint32Ev",
+                    "-Wl,--wrap=_ZN7esphome9millis_64Ev",
                     *objects, "-o", binary], check=True)
     scan_log = Path(temp) / "monitor_scan.log"
     subprocess.run([binary], check=True,
