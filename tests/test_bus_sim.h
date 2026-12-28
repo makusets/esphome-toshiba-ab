@@ -131,6 +131,7 @@ struct Board : Clock, TestEstia {
   std::map<std::pair<int, int>, unsigned> attempts;
   std::function<void(const std::vector<uint8_t> &)> on_other;  // any other frame the board sent
   bool pings{true};
+  bool echo{true};
   bool scheduled{false};  // setup()'s timers, run by ESPHome's scheduler, not by step()
   size_t deepest_queue{0};
   unsigned collisions{0};
@@ -207,7 +208,7 @@ struct Board : Clock, TestEstia {
     const uint32_t quiet = begin - last_byte_ms;
     // Something was still coming in when the board began to write.
     if (!wire.empty() && wire.begin()->first < uint64_t(begin) * 1000 + 2 * BYTE_US) ++collisions;
-    trickle_us(w, uint64_t(begin) * 1000, BYTE_US);  // the echo
+    if (echo) trickle_us(w, uint64_t(begin) * 1000, BYTE_US);
     g_sim_ms += (w.size() * BYTE_US + 999) / 1000;
     g_scan_clock_ms = g_sim_ms;
     sent.push_back({begin, g_sim_ms, quiet, w});

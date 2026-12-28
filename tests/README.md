@@ -162,6 +162,16 @@ Mode checks (`tests/test_modes.h`) verify, on the Normal and HM formats, the exa
 Heat/Cool and Fan only, that Off queues the power-off alone, and the HA mode and action shown for Dry, Fan only
 and Auto (cooling, heating and idle).
 
+Further checks (`tests/test_gaps.h`) cover the vent bit of a `0x58` status, the 500 ms wait after the board's own
+frame with no echo to hide it, and the wall-mounted louvre select: command bytes, status decoding and the
+refusals (HM bus, no status yet, position out of range).
+
+**Known failure `louvre-auto-6`.** A unit can report Auto as mode 6. `decode_status_mode()` reads that as Auto,
+but `decode_wall_mounted_louvre_()` keeps the 6, so `control_wall_mounted_louvre()` refuses every position while
+the unit is in Auto. Upstream main has the same bug (checked at `2dd5abe`). Boards on an HM bus can't hit it:
+the louvre select works on classic TCC-Link only. The check asserts the refusal, so it passes while the bug is
+there and fails once it is fixed, until the check and this note are changed.
+
 `watch:` checks (`tests/test_watch_snapshot.h`) verify every number of all three sources once per interval,
 spread out, the log lines for a value, `A2`, `A3` and no answer, one question for a number that is also a
 sensor, and nothing with the switch off. `tests/test_read_list_config.py` checks the YAML options of
