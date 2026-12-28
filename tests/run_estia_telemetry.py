@@ -28,7 +28,8 @@ with tempfile.TemporaryDirectory(prefix="estia-tests-") as temp:
     with ThreadPoolExecutor(max_workers=4) as pool:
         objects = list(pool.map(compile_source, enumerate(sources)))
     binary = str(Path(temp) / "test_estia_telemetry")
-    subprocess.run(["g++", "-pthread", "-Wl,--gc-sections", "-Wl,--wrap=_ZN7esphome6millisEv", *objects, "-o", binary], check=True)
+    subprocess.run(["g++", "-pthread", "-Wl,--gc-sections", "-Wl,--wrap=_ZN7esphome6millisEv", "-Wl,--wrap=_ZN7esphome13random_uint32Ev",
+                    *objects, "-o", binary], check=True)
     scan_log = Path(temp) / "monitor_scan.log"
     subprocess.run([binary], check=True,
                    env={**os.environ, "ESPHOME_PREFDIR": str(Path(temp) / "prefs"), "SCAN_LOG_OUT": str(scan_log)})

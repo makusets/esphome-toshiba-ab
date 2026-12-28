@@ -1,5 +1,5 @@
-// A board on a simulated bus, in simulated time: millis() is replaced (the
-// runner links with --wrap), bytes take their time at 2400 baud, the board's
+// A board on a simulated bus, in simulated time: millis() and random_uint32() are
+// replaced (the runner links with --wrap), bytes take their time at 2400 baud, the board's
 // own writes block and echo, and the unit answers what it is asked. Included by
 // test_estia_telemetry.cpp after test_e8_reads.h.
 #pragma once
@@ -8,6 +8,18 @@ static bool g_sim_on = false;
 static uint32_t g_sim_ms = 0;
 extern "C" uint32_t __real__ZN7esphome6millisEv();
 extern "C" uint32_t __wrap__ZN7esphome6millisEv() { return g_sim_on ? g_sim_ms : __real__ZN7esphome6millisEv(); }
+// random_uint32() too: the scans' send jitter and the scheduler's first delays.
+// Seeded for each simulated board, so a run can be repeated. Left to chance, a
+// ping now and then starts in the very millisecond the board does.
+static uint32_t g_sim_random = 0;
+extern "C" uint32_t __real__ZN7esphome13random_uint32Ev();
+extern "C" uint32_t __wrap__ZN7esphome13random_uint32Ev() {
+  if (!g_sim_on) return __real__ZN7esphome13random_uint32Ev();
+  g_sim_random ^= g_sim_random << 13;  // xorshift32
+  g_sim_random ^= g_sim_random >> 17;
+  g_sim_random ^= g_sim_random << 5;
+  return g_sim_random;
+}
 
 namespace bus_sim {
 
@@ -19,6 +31,7 @@ struct Clock {
   Clock() {
     g_sim_on = true;
     g_sim_ms = 10000000;
+    g_sim_random = 0x2545F491;
     g_scan_clock_ms = g_sim_ms;
   }
   ~Clock() { g_sim_on = false; }
