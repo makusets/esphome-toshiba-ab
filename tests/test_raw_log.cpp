@@ -15,6 +15,7 @@ static uint32_t now_ms = 0;
 uint32_t millis() { return now_ms; }
 // Other VERBOSE log lines are not under test; discard them.
 void esp_log_printf_(int, const char *, int, const char *, ...) {}
+void esp_log_str_(int, const char *, int, const char *) {}  // ESPHome 2026.12, for a line with no format
 }  // namespace esphome
 
 using esphome::toshiba_ab::DataFrameReader;

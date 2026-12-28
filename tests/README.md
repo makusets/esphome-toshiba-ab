@@ -167,7 +167,7 @@ outdoor E8 buttons over `00`–`FE`.
 ## Estia R32 telemetry
 
 Generate a host source tree and run the integration checks with ESPHome 2026.9.1
-and a C++20 compiler:
+or 2026.12.2 (CI runs both) and a C++20 compiler:
 
 ```sh
 esphome compile --only-generate tests/estia_host.yaml
