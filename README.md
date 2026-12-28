@@ -661,18 +661,28 @@ button:
       - lambda: id(ac).start_memory_scan(false, 0x0000, 0x00FF);  // outdoor, first, last
 ```
 
-> A memory scan log can contain a unit's **serial number**. Check it before sharing it.
+> A memory scan log can contain a unit's **serial number**: an indoor unit's at `0010`–`001F` and again at
+> `0680`–`068F`, the outdoor unit's at `0030`–`003F`. Check the log before sharing it.
 
-At the start of every scan the size of a read is found: 32 bytes, or 24, 16, 8, 4 or 2 if the unit doesn't
-give that many correctly. The expected time is logged and shown when it starts.
+At the start of every scan the size of a read is found: 16 bytes, or 8, 4 or 2 if the unit doesn't give that
+many correctly. The expected time is logged and shown when it starts. A scan never asks for more than 16
+bytes: the indoor units tried give no more (asked for 32 they send 16, asked for 24 they send 8), and after a
+32-byte read an outdoor unit left questions unanswered for about a minute.
+
+On u-series VRF indoor units the memory is `0000`–`07FF`; `0800`–`08FF` is refused.
 
 ```text
-start scan 0C: 0000 to 00FF, about 8 s; heap 18776 free, 10232 largest block
-0C size check: 32 bytes ok
-0C 0040 size 9F value 00 00 00 00 00 00 00 00 84 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+start scan 0C: 0000 to 00FF, about 13 s; heap 18776 free, 10232 largest block
+0C size check: 16 bytes ok
+0C 0040 size 8F value 00 00 00 00 00 00 00 00 84 03 00 00 00 00 00 00
+end scan 0C: asked 16, value 16, not available 0, busy 0, no answer 0, complete; 12 s; heap 18504 free, 10232 largest block
+```
+
+An outdoor read's line starts with `out`, and a refused read says so:
+
+```text
 out 0C 0000 size 81 value E2 02
-0C 0500 size 9F not available
-end scan 0C: asked 8, value 8, not available 0, busy 0, no answer 0, complete; 7 s; heap 18504 free, 10232 largest block
+0C 0800 size 8F not available
 ```
 
 A read with no answer or a busy one is asked once more (after 1 s, or 10 s when busy), then logged. Five
@@ -680,8 +690,8 @@ reads in a row without an answer end the scan, and so do 256 addresses in a row 
 data. The rest is as for an E8 scan: what stops it, commands and the temperature report first, the stop
 button and the progress sensor.
 
-In simulation with `quiet_time: 250ms` and `max_pause: 100s`, `0000`–`00FF` takes about 7 s at 32 bytes and
-1½ minutes at 2; `0000`–`0FFF` about 1½ minutes at 32 bytes and 33 minutes at 2.
+In simulation with `quiet_time: 250ms` and `max_pause: 100s`, `0000`–`00FF` takes about 12 s at 16 bytes and
+1½ minutes at 2; `0000`–`0FFF` about 4 minutes at 16 bytes and 33 minutes at 2.
 
 #### Running scans from a lambda
 

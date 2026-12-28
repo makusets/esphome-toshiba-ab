@@ -33,7 +33,7 @@ static std::vector<MemoryRead> scan_reads(const MemoryUnit &unit, size_t check) 
 
 // Every address from first to last is read once, `size` bytes at a time, and
 // logged with what it holds.
-static void check_range(bool outdoor, uint16_t first, uint16_t last, uint8_t size = 32) {
+static void check_range(bool outdoor, uint16_t first, uint16_t last, uint8_t size = 16) {
   Board board;
   board.set_monitor_scan_quiet_time(250);
   MemoryUnit unit(board);
@@ -42,11 +42,11 @@ static void check_range(bool outdoor, uint16_t first, uint16_t last, uint8_t siz
   const uint32_t addresses = uint32_t(last) - first + 1, count = (addresses + size - 1) / size;
   // The size check: the start, then an end and the block per size tried.
   size_t tried = 1;
-  for (const uint8_t n : {32, 24, 16, 8, 4}) {
+  for (const uint8_t n : {16, 8, 4}) {
     if (n == size) break;
     ++tried;
   }
-  const size_t check = size == 2 ? 11 : 1 + 2 * tried;
+  const size_t check = size == 2 ? 7 : 1 + 2 * tried;
   const auto reads = scan_reads(unit, check);
   assert(reads.size() == count && board.collisions == 0 && board.sensor_query_timeouts_ == 0);
   uint32_t at = first;
@@ -70,7 +70,7 @@ static void memory_range_checks() {
     check_range(outdoor, 0x0042, 0x0049);  // inside one block
     check_range(outdoor, 0x0048, 0x0048);  // one address
     check_range(outdoor, 0x0000, 0x0021);  // not a multiple of the size
-    check_range(outdoor, 0x0105, 0x0180, 16);
+    check_range(outdoor, 0x0105, 0x0180, 8);
     check_range(outdoor, 0xFF00, 0xFFFF);
     check_range(outdoor, 0xFFF1, 0xFFFF);
     check_range(outdoor, 0xFFFF, 0xFFFF);
@@ -93,10 +93,10 @@ static void memory_range_checks() {
     assert(!board.start_memory_scan(false, 0, 1) && board.has("scan 0C not started: a scan is already running\n"));
     while (board.scan_.active) board.step();
     board.run(100);
-    assert(states.front() == "refused: start is above end" && states.back() == "done: 3 answered");
+    assert(states.front() == "refused: start is above end" && states.back() == "done: 6 answered");
     assert(std::find(states.begin(), states.end(), "out 0C 0020/005F") != states.end());
     assert(states[1].rfind("out 0C about ", 0) == 0);
-    assert(board.lines("[e8_scan] out 0C size check: 32 bytes ok") == 1);
+    assert(board.lines("[e8_scan] out 0C size check: 16 bytes ok") == 1);
   }
   std::cout << "Memory range checks passed\n";
 }
@@ -111,13 +111,14 @@ static void memory_size_checks() {
         unit.most = most;
         unit.longer = longer;
         run_memory(board, outdoor, 0x0200, 0x022F);
+        const uint8_t size = std::min<uint8_t>(most, 16);
         const std::string prefix = outdoor ? "[e8_scan] out " : "[e8_scan] ";
-        assert(board.has(prefix + (most == 2 ? "0C size check: using 2 bytes, about "
-                                             : "0C size check: " + std::to_string(most) + " bytes ok")));
-        assert(board.scan_.end == 1 && board.scan_.memory_size == most);
-        assert(board.scan_.answered == (0x30 + most - 1) / most && board.scan_.timeouts == 0);
-        assert(unit.reads.back().bytes <= most);
-        assert(board.lines(memory_value_line(unit, outdoor, 0x0200, most)) == 1);
+        assert(board.has(prefix + (size == 2 ? "0C size check: using 2 bytes, about "
+                                             : "0C size check: " + std::to_string(size) + " bytes ok")));
+        assert(board.scan_.end == 1 && board.scan_.memory_size == size);
+        assert(board.scan_.answered == (0x30 + size - 1) / size && board.scan_.timeouts == 0);
+        assert(unit.reads.back().bytes <= size);
+        assert(board.lines(memory_value_line(unit, outdoor, 0x0200, size)) == 1);
       }
   // The size is not remembered for the next scan.
   {
@@ -126,9 +127,9 @@ static void memory_size_checks() {
     unit.most = 8;
     run_memory(board, false, 0x0000, 0x003F);
     assert(board.scan_.memory_size == 8);
-    unit.most = 32;
+    unit.most = 16;
     run_memory(board, false, 0x0000, 0x003F);
-    assert(board.scan_.memory_size == 32);
+    assert(board.scan_.memory_size == 16);
   }
   // Not even the first two bytes: 2 at a time.
   {
@@ -217,8 +218,8 @@ static void memory_answer_checks() {
     MemoryUnit unit(board);
     unit.content = [](bool, uint32_t at) { return uint8_t(at >= 0x0100 && at < 0x0400 ? 0 : at * 7 + 5); };
     run_memory(board, false, 0x0000, 0x04FF);
-    assert(board.scan_.end == 1 && board.scan_.answered == 40);
-    assert(board.lines(memory_value_line(unit, false, 0x0200, 32)) == 1);
+    assert(board.scan_.end == 1 && board.scan_.answered == 80);
+    assert(board.lines(memory_value_line(unit, false, 0x0200, 16)) == 1);
   }
   // Five reads in a row without an answer end it.
   for (const unsigned silent : {4u, 5u}) {
@@ -226,13 +227,13 @@ static void memory_answer_checks() {
     board.set_monitor_scan_quiet_time(250);
     MemoryUnit unit(board);
     unit.special = [silent](const MemoryRead &r, unsigned) {
-      return r.bytes == 32 && r.at >= 0x0100 && r.at < 0x0100 + silent * 32;
+      return r.bytes == 16 && r.at >= 0x0100 && r.at < 0x0100 + silent * 16;
     };
     run_memory(board, false, 0x0100, 0x01FF);
     if (silent == 5)
       assert(board.scan_.end == 2 && board.has("stopped: no answer 5 times in a row;") && board.scan_.timeouts == 5);
     else
-      assert(board.scan_.end == 1 && board.scan_.timeouts == 4 && board.scan_.answered == 4);
+      assert(board.scan_.end == 1 && board.scan_.timeouts == 4 && board.scan_.answered == 12);
   }
   std::cout << "Memory answer checks passed\n";
 }
@@ -269,8 +270,8 @@ static void memory_wire_checks() {
     const char *wire;
   };
   for (const Case &c : {Case{false, 0x0048, 2, "41 00 15 07 08 0C 81 00 00 48 00 9E"},
-                        Case{false, 0x0040, 32, "41 00 15 07 08 0C 9F 00 00 40 00 88"},
-                        Case{false, 0x0140, 32, "41 00 15 07 08 0C 9F 00 01 40 00 89"},
+                        Case{false, 0x0040, 16, "41 00 15 07 08 0C 8F 00 00 40 00 98"},
+                        Case{false, 0x0140, 16, "41 00 15 07 08 0C 8F 00 01 40 00 99"},
                         Case{true, 0x0000, 2, "41 00 17 0A 08 80 EF 00 0C 81 00 00 00 00 B6"}}) {
     Board board;
     board.run(100);
@@ -322,8 +323,8 @@ static void memory_pause_checks() {
     assert(longest < 180000);
     // Each address once.
     std::map<uint16_t, unsigned> seen;
-    for (size_t i = 11; i < unit.reads.size(); ++i) ++seen[unit.reads[i].at];
-    assert(seen.size() == 2048 && unit.reads.size() == 2048 + 11);
+    for (size_t i = 7; i < unit.reads.size(); ++i) ++seen[unit.reads[i].at];
+    assert(seen.size() == 2048 && unit.reads.size() == 2048 + 7);
     assert(l.board.has("asked 2048, value 2048, not available 0, busy 0, no answer 0, complete;"));
     std::cout << (outdoor ? "Outdoor" : "Indoor") << " memory with breaks: " << l.breaks.size()
               << " breaks, longest gap of a sensor " << longest / 1000.0 << " s" << std::endl;
@@ -339,8 +340,8 @@ static void memory_time_checks() {
     double limit;  // s, about 10 % above what it takes
   };
   const Case cases[] = {
-      {false, 0x00FF, 32, 7.8}, {false, 0x00FF, 2, 94}, {false, 0x0FFF, 32, 102}, {false, 0x0FFF, 2, 2200},
-      {true, 0x00FF, 32, 8.4},  {true, 0x00FF, 2, 95},  {true, 0x0FFF, 32, 116},  {true, 0x0FFF, 2, 2207},
+      {false, 0x00FF, 16, 13.4}, {false, 0x00FF, 2, 91}, {false, 0x0FFF, 16, 267}, {false, 0x0FFF, 2, 2198},
+      {true, 0x00FF, 16, 13.5},  {true, 0x00FF, 2, 92},  {true, 0x0FFF, 16, 268},  {true, 0x0FFF, 2, 2204},
   };
   for (const auto &c : cases) {
     Board board;
@@ -358,12 +359,26 @@ static void memory_time_checks() {
     std::cout << "Time: " << (c.outdoor ? "outdoor" : "indoor") << " memory 0000-" << (c.last == 0xFF ? "00FF" : "0FFF")
               << " at " << int(c.size) << " bytes: " << seconds << " s (said"
               << board.log.substr(board.log.find("about ", at) + 5, 6) << ")" << std::endl;
-    double limit = c.limit;
-    // Outdoor 0000-0FFF at 32 bytes ends close to max_pause: with some send
-    // jitter it takes a 60 s break first, with other jitter it doesn't.
-    if (c.outdoor && c.last == 0x0FFF && c.size == 32 && board.has("waiting 60 s for normal polling")) limit += 61;
-    assert(seconds <= limit);
+    assert(seconds <= c.limit);
   }
+}
+
+// Whatever a unit could give or does with a long read, none over 16 bytes is
+// asked, the size check's included.
+static void memory_limit_checks() {
+  for (const bool outdoor : {false, true})
+    for (const uint8_t most : {2, 8, 16, 32, 64})
+      for (const auto longer : {MemoryUnit::REFUSE, MemoryUnit::SHORT, MemoryUnit::WRONG, MemoryUnit::SILENT}) {
+        Board board;
+        board.set_monitor_scan_quiet_time(250);
+        MemoryUnit unit(board);
+        unit.most = most;
+        unit.longer = longer;
+        run_memory(board, outdoor, 0x0000, 0x00FF);
+        assert(board.scan_.end == 1 && !unit.reads.empty());
+        for (const auto &r : unit.reads) assert(r.bytes <= 16);
+      }
+  std::cout << "Memory read limit checks passed\n";
 }
 
 // What a full scan run from YAML needs: did it start, is one running, and how
@@ -421,6 +436,7 @@ static void memory_checks() {
   memory_wire_checks();
   memory_range_checks();
   memory_size_checks();
+  memory_limit_checks();
   memory_answer_checks();
   memory_pause_checks();
   memory_time_checks();

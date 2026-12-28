@@ -123,8 +123,8 @@ static void command_during(Send what, During during, bool slow) {
     for (const auto &q : list) assert(board.lines(value_line(q)) == 1);
     assert(board.has(end_line(20, 20, 0, 0, 0, "complete")));
   } else {
-    for (uint16_t at = 0; at < 0x0200; at += 32) assert(board.lines(memory_value_line(unit, false, at, 32)) == 1);
-    assert(board.has("end scan 0C: asked 16, value 16, not available 0, busy 0, no answer 0, complete;"));
+    for (uint16_t at = 0; at < 0x0200; at += 16) assert(board.lines(memory_value_line(unit, false, at, 16)) == 1);
+    assert(board.has("end scan 0C: asked 32, value 32, not available 0, busy 0, no answer 0, complete;"));
   }
 }
 

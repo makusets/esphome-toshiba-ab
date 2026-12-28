@@ -92,7 +92,9 @@ static constexpr uint8_t SNAPSHOT_MAX_SILENT = 5;
 static constexpr uint8_t SNAPSHOT_JITTER_MS = 50;
 #ifdef USE_TOSHIBA_AB_MEMORY_SCAN
 // The read sizes the size check tries, and where it reads: known content.
-static constexpr uint8_t MEMORY_SIZES[] = {32, 24, 16, 8, 4};
+// Never over 16: indoor units give no more, and after a 32-byte read the outdoor
+// unit left questions unanswered for about a minute.
+static constexpr uint8_t MEMORY_SIZES[] = {16, 8, 4};
 static constexpr uint8_t MEMORY_FALLBACK_SIZE = 2;
 static constexpr uint16_t MEMORY_CHECK_INDOOR = 0x0040;
 static constexpr uint16_t MEMORY_CHECK_OUTDOOR = 0x0000;
@@ -385,7 +387,7 @@ uint32_t ToshibaAbClimate::memory_estimate_s_() const {
   const uint32_t per = (32 + s.memory_size) * 46 / 10 + 180 + (quiet != 0 ? quiet + SNAPSHOT_JITTER_MS / 2 : s.spacing_ms);
   uint32_t ms = (s.total - s.index) * per;
   if (s.memory_check == 0)
-    ms += 3 * per;  // the size check of a unit that gives 32
+    ms += 3 * per;  // the size check of a unit that gives 16
 #ifdef USE_TOSHIBA_AB_SCAN_PAUSE
   if (this->scan_max_pause_ms_ != 0 && s.total - s.index >= SCAN_BREAK_MIN_LEFT)
     ms += ms / this->scan_max_pause_ms_ * SCAN_BREAK_MS;
@@ -455,7 +457,7 @@ __attribute__((noinline)) void ToshibaAbClimate::memory_size_check_(ReadStatus s
     LIST_LOGI("%s0C size check: using %u bytes, about %" PRIu32 " s", prefix, found, this->memory_estimate_s_());
 }
 
-// One line per read. The longest is 32 bytes: kept off the stack.
+// One line per read. The longest is 16 bytes: kept off the stack.
 static __attribute__((noinline)) void log_memory_line(ReadSource source, uint16_t at, uint8_t want, ReadStatus status,
                                                       const uint8_t *bytes) {
   static char hex[MEMORY_SIZES[0] * 3 + 1];

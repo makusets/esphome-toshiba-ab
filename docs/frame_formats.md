@@ -756,8 +756,10 @@ raw − 104 °C above (161 is 57 °C).
 ### `0C` reads (memory)
 
 A read-only question about a run of bytes at a 16-bit address, high byte first. That the bytes are the
-unit's memory is **inferred**. Some addresses can hold a unit's **serial number**: check a scan log before
-sharing it.
+unit's memory is **inferred**.
+
+**Serial numbers:** check a scan log before sharing it. An indoor unit holds its serial number twice, at
+`0010`–`001F` and `0680`–`068F`. The outdoor unit's is at `0030`–`003F`.
 
 The size byte is `80` plus the number of bytes, minus 1. The question ends in `0C <size> 00 <high> <low> 00`
 and the answer in `0C <bytes> 00 <high> <low> 00`: unlike a monitor or E8 answer, it **repeats the address**.
@@ -766,8 +768,8 @@ and the answer in `0C <bytes> 00 <high> <low> 00`: unlike a monitor or E8 answer
 |---|---|---|
 | Indoor question, 2 bytes at `0048` | `41 00 15 07 08 0C 81 00 00 48 00 9E` | captured |
 | Indoor answer, `84 03` | `00 41 18 08 80 0C 84 03 00 00 48 00 12` | captured |
-| Indoor, 32 bytes at `0040` | `41 00 15 07 08 0C 9F 00 00 40 00 88` | calculated |
-| Indoor, 32 bytes at `0140` | `41 00 15 07 08 0C 9F 00 01 40 00 89` | calculated |
+| Indoor, 16 bytes at `0040` | `41 00 15 07 08 0C 8F 00 00 40 00 98` | calculated |
+| Indoor, 16 bytes at `0140` | `41 00 15 07 08 0C 8F 00 01 40 00 99` | calculated |
 | Outdoor question, HM, 2 bytes at `0000` | `A0 00 17 10 00 00 41 08 00 00 80 00 EF 00 0C 81 00 00 00 00 4C FE` | captured |
 | Outdoor answer, HM, `E2 02` | `A0 00 1A 11 00 08 00 00 41 00 EF 00 80 00 0C E2 02 00 00 00 00 B1 2F` | captured |
 | Outdoor question, classic | `41 00 17 0A 08 80 EF 00 0C 81 00 00 00 00 B6` | calculated, never sent |
@@ -777,11 +779,13 @@ The wired remote's 30 s ping is the indoor question for 2 bytes at `0048`. A ref
 
 Seen on u-series VRF units:
 
-- **Indoor:** 1 to 16 bytes work. `0000`–`00FF` holds data; `0100`–`0107` and `0140`–`014F` answered with
-  zeros. A read across `00FF` carries on into `0100`.
-- **Outdoor:** 1 and 2 bytes work, for `0000`–`00DF`.
-- **Not known:** reads longer than these, where indoor memory ends, and whether the outdoor unit takes an
-  address above `00FF`.
+- **Indoor:** 1 to 16 bytes work, on both units tried. Asked for 32 they send 16, asked for 24 they send 8.
+  Memory is `0000`–`07FF`; `0800`–`08FF` is refused. `0000`–`00FF` holds data; `0100`–`0107` and
+  `0140`–`014F` answered with zeros. A read across `00FF` carries on into `0100`.
+- **Outdoor:** 1, 2 and 8 bytes work. All of `0000`–`0FFF` answered. A 32-byte question was followed by about
+  a minute of unanswered questions.
+- **Never ask for more than 16 bytes**, indoors or outdoors.
+- **Not known:** whether the outdoor unit takes a 16-byte read, and where its memory ends.
 
 ### Call level (`E8 … 94`)
 

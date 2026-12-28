@@ -399,7 +399,7 @@ static std::vector<uint8_t> memory_answer_frame(bool outdoor, uint16_t at, const
 struct MemoryUnit {
   enum Longer { REFUSE, SHORT, WRONG, SILENT };
   Board &board;
-  uint8_t most{32};  // bytes it gives in one read
+  uint8_t most{16};  // bytes it gives in one read
   Longer longer{REFUSE};
   std::function<uint8_t(bool, uint32_t)> content = [](bool outdoor, uint32_t at) {
     return uint8_t(at * 7 + (at >> 8) * 3 + (outdoor ? 0x91 : 0x05));
