@@ -269,8 +269,11 @@ static void scan_time_checks() {
     start(board, which);
     while (board.scan_.active) board.step();
     assert(board.scan_.end == 1);
+    const double seconds = (board.elapsed() - from) / 1000.0;
     std::cout << "Time: " << (which == Which::MONITOR ? "monitor" : which == Which::E8 ? "E8" : "outdoor E8")
-              << " 00-FE, quiet_time 250ms, max_pause 100s: " << (board.elapsed() - from) / 1000.0 << " s" << std::endl;
+              << " 00-FE, quiet_time 250ms, max_pause 100s: " << seconds << " s" << std::endl;
+    // About 10 % above 205, 201 and 217 s.
+    assert(seconds <= (which == Which::MONITOR ? 225 : which == Which::E8 ? 221 : 238));
   }
 }
 

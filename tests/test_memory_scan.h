@@ -332,24 +332,38 @@ static void memory_pause_checks() {
 }
 
 static void memory_time_checks() {
-  for (const bool outdoor : {false, true})
-    for (const uint16_t last : {0x00FF, 0x0FFF})
-      for (const uint8_t size : {32, 2}) {
-        Board board;
-        board.set_monitor_scan_quiet_time(250);
-        board.set_monitor_scan_max_pause(100000);
-        MemoryUnit unit(board);
-        unit.most = size;
-        board.run(1000);
-        const uint32_t from = board.elapsed();
-        assert(board.start_memory_scan(outdoor, 0, last));
-        while (board.scan_.active) board.step();
-        assert(board.scan_.end == 1);
-        const size_t at = board.log.find(size == 2 ? "using 2 bytes, about " : ", about ");
-        std::cout << "Time: " << (outdoor ? "outdoor" : "indoor") << " memory 0000-" << (last == 0xFF ? "00FF" : "0FFF")
-                  << " at " << int(size) << " bytes: " << (board.elapsed() - from) / 1000.0 << " s (said"
-                  << board.log.substr(board.log.find("about ", at) + 5, 6) << ")" << std::endl;
-      }
+  struct Case {
+    bool outdoor;
+    uint16_t last;
+    uint8_t size;
+    double limit;  // s, about 10 % above what it takes
+  };
+  const Case cases[] = {
+      {false, 0x00FF, 32, 7.8}, {false, 0x00FF, 2, 94}, {false, 0x0FFF, 32, 102}, {false, 0x0FFF, 2, 2200},
+      {true, 0x00FF, 32, 8.4},  {true, 0x00FF, 2, 95},  {true, 0x0FFF, 32, 116},  {true, 0x0FFF, 2, 2207},
+  };
+  for (const auto &c : cases) {
+    Board board;
+    board.set_monitor_scan_quiet_time(250);
+    board.set_monitor_scan_max_pause(100000);
+    MemoryUnit unit(board);
+    unit.most = c.size;
+    board.run(1000);
+    const uint32_t from = board.elapsed();
+    assert(board.start_memory_scan(c.outdoor, 0, c.last));
+    while (board.scan_.active) board.step();
+    assert(board.scan_.end == 1);
+    const double seconds = (board.elapsed() - from) / 1000.0;
+    const size_t at = board.log.find(c.size == 2 ? "using 2 bytes, about " : ", about ");
+    std::cout << "Time: " << (c.outdoor ? "outdoor" : "indoor") << " memory 0000-" << (c.last == 0xFF ? "00FF" : "0FFF")
+              << " at " << int(c.size) << " bytes: " << seconds << " s (said"
+              << board.log.substr(board.log.find("about ", at) + 5, 6) << ")" << std::endl;
+    double limit = c.limit;
+    // Outdoor 0000-0FFF at 32 bytes ends close to max_pause: with some send
+    // jitter it takes a 60 s break first, with other jitter it doesn't.
+    if (c.outdoor && c.last == 0x0FFF && c.size == 32 && board.has("waiting 60 s for normal polling")) limit += 61;
+    assert(seconds <= limit);
+  }
 }
 
 // What a full scan run from YAML needs: did it start, is one running, and how
