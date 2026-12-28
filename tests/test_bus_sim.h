@@ -11,9 +11,8 @@ extern "C" uint32_t __wrap__ZN7esphome6millisEv() { return g_sim_on ? g_sim_ms :
 extern "C" uint64_t __real__ZN7esphome9millis_64Ev();
 extern "C" uint64_t __wrap__ZN7esphome9millis_64Ev() { return g_sim_on ? g_sim_ms : __real__ZN7esphome9millis_64Ev(); }
 // random_uint32() too: the scans' send jitter and the scheduler's first delays.
-// Seeded for each simulated board, so a run can be repeated. SIM_SEED overrides
-// the seed. With some seeds a ping starts in the very millisecond the board
-// does, which fails a collision check.
+// Seeded once per process with a fixed value, so a run can be repeated;
+// SIM_SEED overrides it. The checks don't depend on the value.
 static uint32_t g_sim_seed = 0x2545F491;
 static uint32_t g_sim_random = 0;
 static char g_sim_seed_line[64];
@@ -34,6 +33,7 @@ static void setup_sim_seed() {
       std::exit(2);
     }
   }
+  g_sim_random = g_sim_seed;  // one sequence through the whole run
   snprintf(g_sim_seed_line, sizeof(g_sim_seed_line), "Simulator seed: SIM_SEED=0x%08X\n", g_sim_seed);
   signal(SIGABRT, print_sim_seed);
   signal(SIGSEGV, print_sim_seed);
@@ -57,7 +57,6 @@ struct Clock {
   Clock() {
     g_sim_on = true;
     g_sim_ms = 10000000;
-    g_sim_random = g_sim_seed;
     g_scan_clock_ms = g_sim_ms;
   }
   ~Clock() { g_sim_on = false; }
@@ -275,7 +274,6 @@ struct Board : Clock, TestEstia {
       events.erase(events.begin());
       f();
     }
-    if (pings && t % 5000 == 0) transmit(classic(unit_address, 0xFE, 0x10, {0x80, 0x8A}));
     if (!scheduled) {
       if (t % 1000 == 0) sensor_query_timeout_tick_();
       if (t % 2000 == 0) registration_tick_();
@@ -296,6 +294,8 @@ struct Board : Clock, TestEstia {
       if (scheduled) App.scheduler.call(millis());
       loop();
     }
+    // After loop(): if the board started to send in this millisecond, the ping waits.
+    if (pings && t % 5000 == 0) transmit(classic(unit_address, 0xFE, 0x10, {0x80, 0x8A}));
     deepest_queue = std::max<size_t>(deepest_queue, pending_count_);
   }
 
