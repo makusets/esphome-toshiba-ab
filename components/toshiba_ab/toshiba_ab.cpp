@@ -379,7 +379,7 @@ bool ToshibaAbClimate::maybe_auto_detect_hm_frame_(DataFrame *frame) {
 }
 
 bool ToshibaAbClimate::has_bus_quiet_time_elapsed_(uint32_t now) const {
-  return (now - this->last_received_frame_millis_) >= FRAME_SEND_MILLIS_FROM_LAST_RECEIVE &&
+  return (now - this->last_read_millis_) >= FRAME_SEND_MILLIS_FROM_LAST_RECEIVE &&
          (now - this->last_sent_frame_millis_) >= FRAME_SEND_MILLIS_FROM_LAST_SEND;
 }
 
@@ -4710,8 +4710,9 @@ void ToshibaAbClimate::loop() {
         data_reader.report_pending_discard("idle");
 #endif
         can_read_packet = true;
+        // last_read_millis_ is kept on purpose: has_bus_quiet_time_elapsed_() counts
+        // the quiet time from the last byte, including bytes that were discarded.
         data_reader.reset(incomplete_frame);
-        last_read_millis_ = 0;
       }
     }
   }

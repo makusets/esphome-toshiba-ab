@@ -30,7 +30,7 @@ struct SendUnit : TestEstia {
     set_restore_power_after_setting_mode(false);
   }
   void transmit() {
-    last_received_frame_millis_ = millis() - 1000;
+    last_read_millis_ = millis() - 1000;
     last_sent_frame_millis_ = millis() - 1000;
     last_master_keepalive_ms_.reset();
     loop();

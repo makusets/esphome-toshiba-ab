@@ -1541,7 +1541,7 @@ static void master_keepalive_silence_checks() {
     assert(unit.crc_failure_count_ == crc_failures + 1);
     assert(*unit.last_master_keepalive_ms_ == 123456);
     auto quiet_bus = [&]() {
-      unit.last_received_frame_millis_ = millis() - 1000;
+      unit.last_read_millis_ = millis() - 1000;
       unit.last_sent_frame_millis_ = millis() - 1000;
       unit.last_tu2c_received_frame_millis_ = millis() - 1000;
       unit.last_tu2c_sent_frame_millis_ = millis() - 1000;
@@ -1561,7 +1561,7 @@ static void master_keepalive_silence_checks() {
     uart.transmitted = 0;
     assert(unit.receive_data_frame(&ping));
     assert(!unit.is_master_keepalive_silence_active_(millis()));
-    unit.last_received_frame_millis_ = millis();
+    unit.last_read_millis_ = millis();
     unit.loop();
     assert(uart.transmitted == 0);  // Existing post-RX silence still applies.
     quiet_bus();
@@ -1634,7 +1634,7 @@ static void four_byte_command_ack_checks() {
     unit.boot_millis_ = millis() - INITIAL_FRAME_SEND_BLOCK_MILLIS;
     unit.announce_ack_received_ = true;  // Registered: no announce in the way.
     auto quiet = [&]() {
-      unit.last_received_frame_millis_ = millis() - 1000;
+      unit.last_read_millis_ = millis() - 1000;
       unit.last_sent_frame_millis_ = millis() - 1000;
     };
     quiet();
@@ -1849,7 +1849,7 @@ static void first_gen_fault_refresh_checks() {
   unit.setup();
   assert(code.has_state() && code.state == "None" && active.has_state() && !active.state);
   auto quiet = [&]() {
-    unit.last_received_frame_millis_ = millis() - 1000;
+    unit.last_read_millis_ = millis() - 1000;
     unit.last_sent_frame_millis_ = millis() - 1000;
     unit.last_tu2c_received_frame_millis_ = millis() - 1000;
     unit.last_tu2c_sent_frame_millis_ = millis() - 1000;
@@ -1939,7 +1939,7 @@ static void first_gen_fault_refresh_checks() {
   configured.boot_millis_ = millis() - INITIAL_FRAME_SEND_BLOCK_MILLIS;
   alive.raw[1] = 0x71; alive.raw[6] = dn_checksum(alive.raw, 6);
   assert(configured.receive_data_frame(&alive));
-  configured.last_received_frame_millis_ = millis() - 1000;
+  configured.last_read_millis_ = millis() - 1000;
   configured.last_sent_frame_millis_ = millis() - 1000;
   configured.last_tu2c_received_frame_millis_ = millis() - 1000;
   configured.last_tu2c_sent_frame_millis_ = millis() - 1000;
@@ -2088,7 +2088,7 @@ static void read_only_transmission_checks() {
     unit.set_frame_format(format);
     unit.boot_millis_ = millis() - INITIAL_FRAME_SEND_BLOCK_MILLIS;
     unit.announce_ack_received_ = true;  // Registered: only the queued frames are in play.
-    unit.last_received_frame_millis_ = millis() - 1000;
+    unit.last_read_millis_ = millis() - 1000;
     unit.last_sent_frame_millis_ = millis() - 1000;
     unit.set_autonomous(true);
     unit.demand_enabled_ = true;
@@ -2163,7 +2163,7 @@ static void command_retry_checks() {
       assert(commands.size() == 1 && unit.should_track_command_ack_(commands[0]));
       const auto command = commands[0];
       auto quiet = [&]() {
-        unit.last_received_frame_millis_ = millis() - 1000;
+        unit.last_read_millis_ = millis() - 1000;
         unit.last_sent_frame_millis_ = millis() - 1000;
         unit.last_tu2c_received_frame_millis_ = millis() - 1000;
         unit.last_tu2c_sent_frame_millis_ = millis() - 1000;
@@ -3333,7 +3333,7 @@ static void hm_four_byte_command_ack_checks() {
     const auto command = hm_wire_frame(hex_bytes(c.command));
     assert(unit.should_track_command_ack_(command));
     auto quiet = [&]() {
-      unit.last_received_frame_millis_ = millis() - 1000;
+      unit.last_read_millis_ = millis() - 1000;
       unit.last_sent_frame_millis_ = millis() - 1000;
     };
     quiet();
@@ -3384,7 +3384,7 @@ static void hm_four_byte_command_ack_checks() {
     unit.set_uart_parent(&uart);
     registration_setup(unit, 0x03, 0x40, false);
     unit.announce_ack_received_ = true;
-    unit.last_received_frame_millis_ = millis() - 1000;
+    unit.last_read_millis_ = millis() - 1000;
     unit.last_sent_frame_millis_ = millis() - 1000;
     assert(unit.enqueue_command_(hm_wire_frame(hex_bytes("40:03:11:0B:08:4C:09:2A:6A:00:55:55:00:00:00:54"))));
     unit.loop();
@@ -3558,7 +3558,7 @@ static void hm_raw_echo_checks() {
     assert(unit.remote_address_ == 0x40);
     unit.announce_ack_received_ = true;  // Otherwise raw frames are refused.
     if (sent) {
-      unit.last_received_frame_millis_ = millis() - 1000;
+      unit.last_read_millis_ = millis() - 1000;
       unit.last_sent_frame_millis_ = millis() - 1000;
       assert(unit.send_raw_frame_from_text("A0:00:15:09:00:00:40:08:00:00:07:00:C2:F3:DC"));
       unit.loop();
@@ -3598,7 +3598,7 @@ struct AnnounceUnit : TestEstia {
     master_address_confirmed_ = true;
   }
   void transmit() {
-    last_received_frame_millis_ = millis() - 1000;
+    last_read_millis_ = millis() - 1000;
     last_sent_frame_millis_ = millis() - 1000;
     loop();
   }
@@ -3801,7 +3801,7 @@ struct AutoBoard : TestEstia {
       if (clock % 2000 == 0) registration_tick_();
       const size_t before = uart.writes.size();
       last_sent_frame_millis_ = millis() - 1000;
-      last_received_frame_millis_ = millis() - 1000;
+      last_read_millis_ = millis() - 1000;
       last_master_keepalive_ms_.reset();
       loop();
       for (size_t i = before; i < uart.writes.size(); ++i) {
@@ -6118,7 +6118,7 @@ static void function_checks() {
     setup(f, 300000);
     f.unit.set_uart_parent(&uart);
     auto drive = [&]() {  // one TX slot on a quiet bus after a master keep-alive
-      f.unit.last_received_frame_millis_ = millis() - 1000;
+      f.unit.last_read_millis_ = millis() - 1000;
       f.unit.last_sent_frame_millis_ = millis() - 1000;
       f.unit.last_master_keepalive_ms_ = millis() - 6000;
       f.unit.loop();
@@ -6177,7 +6177,7 @@ static void function_checks() {
     setup(f, 300000);
     f.unit.set_uart_parent(&uart);
     auto drive = [&]() {
-      f.unit.last_received_frame_millis_ = millis() - 1000;
+      f.unit.last_read_millis_ = millis() - 1000;
       f.unit.last_sent_frame_millis_ = millis() - 1000;
       f.unit.last_master_keepalive_ms_ = millis() - 6000;
       f.unit.loop();
@@ -6800,11 +6800,57 @@ static void hm_classic_reply_checks() {
 #include "test_modes.h"
 #include "test_gaps.h"
 
+// The quiet time before a transmission counts from the last byte, not from the
+// last complete frame. Air handler bus, 2026-12-22 12:29:23: junk shifted the
+// reader, so it threw away a wall remote's command in pieces, and the board then
+// transmitted over the unit's ACK.
+static void quiet_after_discarded_bytes_checks() {
+  TestEstia unit;
+  RecordingUart uart;
+  unit.set_uart_parent(&uart);
+  unit.set_frame_format(FrameFormat::HM);
+  unit.boot_millis_ = millis() - INITIAL_FRAME_SEND_BLOCK_MILLIS;
+  unit.can_read_packet = true;
+  const auto age = [&](uint32_t last_byte_ms) {
+    unit.last_read_millis_ = millis() - last_byte_ms;
+    unit.last_received_frame_millis_ = millis() - 1766;  // the last complete frame
+    unit.last_sent_frame_millis_ = millis() - 1954;
+  };
+  const auto hear = [&](const char *hex) {
+    const auto bytes = hex_bytes(hex);
+    uart.rx.insert(uart.rx.end(), bytes.begin(), bytes.end());
+    while (uart.available()) unit.loop();
+  };
+
+  age(1766);
+  hear("00 FE A0 00 11 08 00 00 40 08 00 00 41 02 BF B3");
+  assert(unit.data_reader.data_index_ == 0);  // all of it discarded, no frame completed
+  assert(unit.enqueue_raw_frame_(hex_bytes("41 00 17 08 08 80 EF 00 2C 08 00 16 0B")));
+  age(20);
+  unit.loop();
+  assert(uart.transmitted == 0);
+
+  // Still held after the reader has given up on a fragment. The fragment counts
+  // as one error, however long the silence that follows.
+  hear("A0 00 11");
+  unit.data_reader.consume_reset_count();
+  age(300);
+  for (unsigned i = 0; i < 5; i++) unit.loop();
+  assert(unit.data_reader.data_index_ == 0);
+  assert(unit.data_reader.consume_reset_count() == 1);
+  assert(uart.transmitted == 0);
+
+  age(600);
+  unit.loop();
+  assert(uart.transmitted == 13);
+}
+
 int main() {
   setup_sim_seed();
   zone_mode_capability_checks();
   new (&App) Application();
   host::setup_preferences();
+  quiet_after_discarded_bytes_checks();
   test_a0_address_selection_and_ping();
   a0_restored_slider_checks();
   a0_demand_startup_checks();
