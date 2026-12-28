@@ -158,6 +158,10 @@ the same simulated time (`millis_64()` is replaced too): the repeated announce, 
 the query timeout, the setting-mode guard clearing, the night operation re-send and the setpoint correction.
 Every interval starts after a random delay of up to half of it, at most 5 s.
 
+Mode checks (`tests/test_modes.h`) verify, on the Normal and HM formats, the exact frames queued for Dry,
+Heat/Cool and Fan only, that Off queues the power-off alone, and the HA mode and action shown for Dry, Fan only
+and Auto (cooling, heating and idle).
+
 `watch:` checks (`tests/test_watch_snapshot.h`) verify every number of all three sources once per interval,
 spread out, the log lines for a value, `A2`, `A3` and no answer, one question for a number that is also a
 sensor, and nothing with the switch off. `tests/test_read_list_config.py` checks the YAML options of
