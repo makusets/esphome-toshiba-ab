@@ -1,0 +1,78 @@
+# Everything monitor_scan_esp8266.yaml leaves out: the scan's quiet_time, max_pause and memory scan, watch:
+# and snapshot:. The code differs by #define, so both are compiled.
+esphome:
+  name: monitor-scan-full-test
+  build_path: ../../work/monitor-scan-full-esp8266
+  compile_process_limit: 2
+esp8266:
+  board: esp12e
+logger:
+  baud_rate: 0
+wifi:
+  ssid: placeholder
+  password: placeholder123
+api:
+external_components:
+  - source:
+      type: local
+      path: ../components
+uart:
+  tx_pin: GPIO12
+  rx_pin: GPIO13
+  baud_rate: 2400
+  parity: EVEN
+climate:
+  - platform: toshiba_ab
+    name: Air Handler
+    frame_format: hm
+    master: 0x00
+    remote: 0x41
+    rx_error_events:
+      name: RX Error Events
+    rx_error_events_during_tx:
+      name: RX Error Events During TX
+    tx_echo_mismatches:
+      name: TX Echo Mismatches
+    monitor_temperature_unit: fahrenheit
+    monitor_code_table: vrf_u_series
+    monitor_scan:
+      button: Scan Monitor Codes
+      stop_button: Stop Monitor Scan
+      progress: Monitor Scan Progress
+      quiet_time: 250ms
+      max_pause: 100s
+      memory_scan: true
+    watch:
+      switch: Watch
+      monitor: [0x0E]
+      e8: [0x90]
+      outdoor_e8: [0x1B]
+    snapshot:
+      button: Snapshot
+      switch: Hourly Snapshot
+      monitor: [0x0E]
+      e8: [0x90]
+      outdoor_e8: [0x1B]
+    # One entry of each source.
+    sensors:
+      - address: 0x68
+        interval: 60s
+        sensor:
+          name: Compressor Speed
+      - source: e8
+        address: 0x94
+        interval: 60s
+        valid_range: {min: 0, max: 15}
+        sensor:
+          name: Call Level
+          accuracy_decimals: 0
+          filters:
+            - timeout: 3min
+      - source: outdoor_e8
+        address: 0x3A
+        first_byte: 0
+        byte_count: 2
+        scale: div10
+        interval: 60s
+        sensor:
+          name: Compressor Speed E8

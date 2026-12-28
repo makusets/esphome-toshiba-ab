@@ -1,12 +1,14 @@
 name: Estia regression checks
 on:
-  pull_request:
   push:
-    branches: [main, boards]
+    branches: ['**']
+  pull_request:
 permissions:
   contents: read
 jobs:
   host:
+    # A pull request from a branch of this repository already ran on its push.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -20,10 +22,17 @@ jobs:
       - run: python tests/test_monitor_config.py
       - run: python tests/test_hm_transmit_config.py
       - run: python tests/test_e8_config.py
+      - run: python tests/test_read_list_config.py
       - run: python tests/test_monitor_scan_parser.py
       - run: esphome compile --only-generate tests/estia_host.yaml
       - run: python tests/run_estia_telemetry.py work/estia-host/src
+      - run: g++ -std=c++20 -DUSE_HOST -DESPHOME_LOG_LEVEL=0 -I. -Iwork/estia-host/src tests/test_reader_hm.cpp -o /tmp/test_reader_hm && /tmp/test_reader_hm
+      - run: g++ -std=c++20 -DUSE_HOST -DESPHOME_LOG_LEVEL=0 -I. -Iwork/estia-host/src tests/test_reader_resync.cpp -o /tmp/test_reader_resync && /tmp/test_reader_resync
+      # The raw-log hooks exist only in VERBOSE builds.
+      - run: g++ -std=c++20 -DUSE_HOST -DESPHOME_LOG_LEVEL=6 -I. -Iwork/estia-host/src tests/test_raw_log.cpp -o /tmp/test_raw_log && /tmp/test_raw_log
   esp8266:
+    # A pull request from a branch of this repository already ran on its push.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -35,3 +44,4 @@ jobs:
       - run: esphome compile tests/estia_curve_esp8266.yaml
       - run: esphome compile tests/tu2c_esp8266.yaml
       - run: esphome compile tests/monitor_scan_esp8266.yaml
+      - run: esphome compile tests/monitor_scan_full_esp8266.yaml

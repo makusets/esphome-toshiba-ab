@@ -192,7 +192,10 @@ python3 tests/test_estia_config.py
 esphome compile tests/estia_esp8266.yaml
 ```
 
-GitHub Actions runs these checks and the ESP8266 build for pull requests.
+GitHub Actions (`.github/workflows/estia.yml`) runs the host checks and compiles every `*_esp8266.yaml`
+fixture here on each push to any branch, and on pull requests from other repositories.
+`monitor_scan_esp8266.yaml` builds the scan alone; `monitor_scan_full_esp8266.yaml` adds `quiet_time`,
+`max_pause`, the memory scan, `watch:` and `snapshot:`, which change the code by `#define`.
 
 A0 demand checks verify unknown startup without zero heartbeats, master-echo and
 interface payload offsets, CRC/length/address/range rejection, retained AI2/AI3
