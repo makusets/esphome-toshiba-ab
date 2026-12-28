@@ -16,7 +16,6 @@ static void setup(TestEstia &unit, FrameFormat format) {
 
 // The unit on in heat, fan low, 22 °C.
 static void heating(TestEstia &unit, uint8_t power = 1) {
-  unit.tcc_state = TccState{};
   unit.tcc_state.power = power;
   unit.tcc_state.mode = MODE_HEAT;
   unit.tcc_state.fan = FAN_PEED_LOW;

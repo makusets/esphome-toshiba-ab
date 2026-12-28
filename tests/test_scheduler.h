@@ -130,7 +130,6 @@ static void scheduled_setpoint_limit_checks() {
   board.set_setpoint_limits(minimum, NAN, NAN, NAN);
   board.set_enforce_setpoint_limits_on_status(true);
   board.start_scheduled();
-  board.tcc_state = TccState{};
   board.tcc_state.power = 1;
   board.tcc_state.mode = MODE_COOL;
   board.tcc_state.target_temp = 10.0f;

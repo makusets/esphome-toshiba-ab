@@ -24,6 +24,11 @@ struct TestEstia : ToshibaAbClimate {
   TestEstia() {
     this->boot_millis_ = millis() - 3600000u;
     this->set_hm_transmit_framing(test_hm_transmit_framing);
+    // TccState leaves these unset. A device builds the climate in static, zeroed
+    // memory; a test object on the stack would read whatever was there.
+    TccState &state = this->tcc_state;
+    state.mode = state.fan = state.vent = state.power = 0;
+    state.cooling = state.heating = state.preheating = 0;
   }
   using ToshibaAbClimate::publish_estia_telemetry_;
   // The host runner enables access to internal queues to verify exact wire commands.
