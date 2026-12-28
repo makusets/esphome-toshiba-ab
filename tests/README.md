@@ -149,9 +149,10 @@ Command ACK checks send a `0x11` command through the queue and confirm that both
 the two-byte `80 A1` and four-byte `80 A1 00 4C` replies complete it.
 
 Bus simulator checks (`tests/test_bus_sim.h`) run the board's `loop()` in simulated time (the runner links
-with `-Wl,--wrap` to replace `millis()` and `random_uint32()`, which is seeded so a run can be repeated; `SIM_SEED=<number>` overrides the seed, and a failing run prints the
-one it used): bytes arrive at 2400 baud, the board's own writes block and echo,
-and the unit answers what it is asked. They check that questions queued before registration stay queued and
+with `-Wl,--wrap` to replace `millis()` and `random_uint32()`): bytes arrive at 2400 baud, the board's own writes
+block and echo, and the unit answers what it is asked. The random numbers (send jitter, scheduler delays) come
+from a generator seeded once per run, so a run can be repeated: `SIM_SEED=<number>` overrides the seed, and a
+failing run prints the one it used. The checks are meant to pass with any seed. They check that questions queued before registration stay queued and
 are each asked once afterwards, with the announce ACK and without it.
 
 Timer checks (`tests/test_scheduler.h`) call the real `setup()` and let ESPHome's scheduler fire its timers in
@@ -181,7 +182,8 @@ sensor, and nothing with the switch off. `tests/test_read_list_config.py` checks
 `snapshot:` checks run on the same simulated bus (`tests/test_bus_sim.h`): a full list; lost, late, busy and
 refused answers; five misses; each reason to stop; a command and a temperature report in the middle; polling
 before and after; another remote asking its own questions; a message half received; and the hourly turns.
-The load and timing checks also print what they measure. The same file checks `monitor_scan:`'s E8 and
+The load and timing checks also print what they measure; the full-range code and memory
+scans must finish within about 10 % of their durations of December 2026. The same file checks `monitor_scan:`'s E8 and
 outdoor E8 buttons over `00`–`FE`.
 
 ## Estia R32 telemetry
