@@ -292,11 +292,133 @@ uart:
 climate:
   - platform: toshiba_ab
     name: "Toshiba Estia R32"
+    id: toshiba_estia
     frame_format: a0
 ```
 
 Use [`estia_R32_example.yaml`](estia_R32_example.yaml) for the complete R32 configuration,
 including optional demand emulation, sensors and runtime switches.
+
+### Optional R32 DN number entities
+
+A0/R32 service codes ("DN" codes) can be exposed as opt-in Home Assistant
+number entities. Only the codes listed in YAML are created, and the component
+never scans the DN space. Each entity reads once after boot; periodic refresh
+is opt-in via `update_interval` (default `never`).
+
+```yaml
+number:
+  - platform: toshiba_ab
+    toshiba_ab_id: toshiba_estia
+    name: "Estia Heating Flow Upper Limit"
+    dn: 0x1A
+    min_value: 37
+    max_value: 65
+    step: 1
+    # update_interval: 30min  # optional; default never
+```
+
+Only these supported writable codes are accepted, with the numeric domain
+from the Toshiba service manual DN table:
+
+| DN | Manual description | Range | Signed |
+| --- | --- | --- | --- |
+| `0x09` | DHW boost target | 40..80 | no |
+| `0x1A` | Zone 1 heating upper limit | 37..55/65 | no |
+| `0x20` | Normal DHW start | 20..45 | no |
+| `0x21` | DHW heat-pump stop temperature | 40..65 | no |
+| `0x22` | Outdoor priority crossover | -40..20 | yes |
+| `0x25` | Cold-weather DHW compensation | 0..15 | no |
+| `0x27` | Heating curve shift | -5..5 | yes |
+
+`0x1A` is model-dependent: the manual gives 55 or 65 as the upper bound.
+Other DN codes are available for read-only diagnostics via
+`toshiba_ab.read_dn`; the number entity and `toshiba_ab.write_dn` accept only
+the codes listed above. Omitted bounds default to the listed limits; the device
+can narrow them further. Use whole numbers for the bounds, step and values.
+
+DN identifiers are hexadecimal. Write `dn: 0x20` for DN20; a bare `dn: 20` is
+decimal 20, which selects DN `0x14` (the group address). The number entity
+rejects that code as not writable. The same rule applies to action lambdas:
+return `0x20` for DN20.
+
+The read and write frames use the ESP's current A0 source and master
+addresses. A write is never published optimistically and is serialized as one
+transaction:
+
+1. A fresh `F5` read obtains the unit's current, maximum and minimum.
+2. The value must lie in the intersection of the entity's configured range,
+   the manual range above and the unit's fresh device range. If it does not,
+   no write frame is sent and the entity republishes the observed value.
+3. The write frame is transmitted. Its `00:A1` reply with `00:15` in the
+   payload is accepted only after transmission. The ACK contains no DN or value.
+4. After the ACK, a fresh readback must match the written byte exactly. That
+   readback, not the ACK, is the success criterion.
+5. The write is never repeated after its ACK. If readback does not match
+   within the bounded retries, the entity publishes the observed value and
+   leaves reconciliation to the caller. Before the ACK, one bounded transmit
+   retry is allowed. Up to four writes can wait to start; bus and queue waits
+   are bounded.
+6. A remote-address collision or read-only mode cancels the active transaction
+   and every queued write with a failure callback; frames carrying the old
+   address are not left behind.
+
+Raw DN requests using the component's own A0 address cannot run alongside
+managed DN operations, since their replies carry no transaction identifier.
+
+See the [Toshiba service manual AE0-2101W, §9 DN table](https://www.toshiba-aircon.co.uk/content/dam/public-toshiba/gb/documents/products/air-to-water-heat-pump/r32-estia-split-system/20230414_SM_AE0-2101W_R32_Hydro-_1XWH_M3_T6-9W_60-110-140_EN.pdf#page=162)
+for model-specific ranges.
+
+### Diagnostic DN read/write actions
+
+DN codes can be read or written from scripts and Home Assistant services with
+the native `toshiba_ab.read_dn` and `toshiba_ab.write_dn` actions. Point an
+optional diagnostic text sensor at the action to see the result:
+
+```yaml
+text_sensor:
+  - platform: template
+    name: "Estia DN result"
+    id: estia_dn_result
+    entity_category: diagnostic
+
+api:
+  actions:
+    - action: read_dn
+      variables:
+        code: int
+      then:
+        - toshiba_ab.read_dn:
+            id: toshiba_estia
+            code: !lambda 'return code;'
+            result: estia_dn_result
+    - action: write_dn
+      variables:
+        code: int
+        value: int
+      then:
+        - toshiba_ab.write_dn:
+            id: toshiba_estia
+            code: !lambda 'return code;'
+            value: !lambda 'return value;'
+            result: estia_dn_result
+```
+
+The read action accepts any 12-bit code and publishes
+`DNxxx = current (raw ..., max ..., min ...)`. Known writable unsigned codes
+are shown unsigned; other diagnostic codes keep the signed manual
+interpretation (for example DN A1 displays -20 for raw `0xEC`).
+
+The write action accepts a request value in the code's signed or unsigned
+range; values outside `-128..255` are rejected before narrowing. The code must
+be one of the writable codes in the table above and the value must fit that
+code's manual range.
+It reports `write queued` or `write rejected` immediately, then publishes the
+final `verified`, `not applied`, range failure, timeout or cancellation through
+the result sensor. It uses the same fresh range read, TX-tracked ACK and
+readback verification as the number entity, and never retries a write after
+its ACK. These actions are for one-shot diagnostics and scripts; use the
+number entity for codes you control regularly.
 
 ### Optional BME280
 
