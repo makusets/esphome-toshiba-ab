@@ -837,6 +837,10 @@ void ToshibaAbClimate::handle_remote_address_collision_(uint8_t address, const c
   const uint8_t min_address = estia ? TOSHIBA_ESTIA_REMOTE_DEFAULT
                                   : tu2c ? TOSHIBA_TU2C_REMOTE_DEFAULT : TOSHIBA_REMOTE_DEFAULT;
   if (address < min_address || address > max_address || address == sensor_address) return;
+  if (!this->remote_address_auto_ && address == this->remote_address_ &&
+      !this->occupied_remote_addresses_.test(address)) {
+    ESP_LOGW(TAG, "Remote 0x%02X already in use. Remove 'remote' from YAML to enable automatic reassignment", address);
+  }
   this->occupied_remote_addresses_.set(address);
   if (!this->remote_address_auto_ || address != this->remote_address_) return;
 
@@ -872,6 +876,7 @@ void ToshibaAbClimate::handle_remote_address_collision_(uint8_t address, const c
   }
   if (next > max_address) {
     this->remote_address_available_ = false;
+    this->publish_local_remote_address_();
     this->announce_ack_received_ = false;
     ESP_LOGW(TAG, "No unused remote address remains through 0x%02X; suppressing remote transmissions", max_address);
     return;
@@ -879,6 +884,7 @@ void ToshibaAbClimate::handle_remote_address_collision_(uint8_t address, const c
   this->remote_address_ = next;
   this->remote_address_available_ = true;
   if (a0) this->estia_source_address_ = next;
+  this->publish_local_remote_address_();
   if (estia || a0) {
     ESP_LOGI(TAG, "%s at 0x%02X; switching to remote address 0x%02X", reason, old, next);
     return;
@@ -1801,6 +1807,7 @@ void ToshibaAbClimate::setup() {
   }
 
   this->update_frame_validation_();
+  this->publish_local_remote_address_();
   this->publish_bus_inventory_();
 
     // next block manages the temp reporting to the central unit using the external sensor approach if configured,
@@ -2209,12 +2216,12 @@ void ToshibaAbClimate::process_received_data(const struct DataFrame *frame) {
       // current address, shift to the next address up to 0x49, skipping 0x42
       // because it is reserved for external room-temperature reports.
       this->handle_remote_address_collision_(frame->source, "Remote auto-address collision detected");
+      if (frame->source != TOSHIBA_TEMP_SENSOR) this->record_discovered_address_(frame->source, true);
       ESP_LOGD(TAG, "Received data from remote:");
 
       // Remote announce: 40 F0 15 02 00 0D ..
       if (this->is_remote_announce_frame_(frame)) {
         log_data_frame("Remote announce", frame);
-        this->handle_remote_address_collision_(frame->source, "Remote announce collision detected");
 
       // Remote temperature push: 40 00 55 05 08 81 01 6E 00 ..
       } else if (frame->opcode1 == OPCODE_TEMPERATURE &&
@@ -2250,7 +2257,6 @@ void ToshibaAbClimate::process_received_data(const struct DataFrame *frame) {
                 frame->data[1] == OPCODE2_PING_PONG &&         // 0x0C
                 frame->data[2] == OPCODE2_READ_STATUS) {       // 0x81
         log_data_frame("Remote PING", frame);
-        this->record_discovered_address_(frame->source, true);
         
         // Auto-update master address if enabled and different from current
         if (this->master_address_auto_ &&
@@ -3072,8 +3078,15 @@ void ToshibaAbClimate::record_discovered_address_(uint8_t address, bool remote) 
   if (addresses.test(address)) return;
 
   addresses.set(address);
-  ESP_LOGI(TAG, "Discovered %s keepalive address 0x%02X", remote ? "remote" : "indoor unit", address);
+  ESP_LOGI(TAG, "Discovered %s address 0x%02X", remote ? "remote" : "indoor unit", address);
   this->publish_bus_inventory_();
+}
+
+void ToshibaAbClimate::publish_local_remote_address_() {
+  if (this->local_remote_address_sensor_ == nullptr) return;
+  char address[5];
+  std::snprintf(address, sizeof(address), "0x%02X", unsigned(this->remote_address_));
+  this->local_remote_address_sensor_->publish_state(this->remote_address_available_ ? address : "Unavailable");
 }
 
 void ToshibaAbClimate::publish_bus_inventory_() {

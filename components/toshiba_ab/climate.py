@@ -48,6 +48,7 @@ CONF_CRC_FAILURES_5MIN = "crc_failures_5min"
 CONF_INDOOR_UNIT_COUNT = "indoor_unit_count"
 CONF_INDOOR_UNITS = "indoor_units"
 CONF_REMOTE_COUNT = "remote_count"
+CONF_LOCAL_REMOTE_ADDRESS = "local_remote_address"
 CONF_REMOTE_ADDRESSES = "remote_addresses"
 CONF_CURVE_SHIFT = "curve_shift"
 
@@ -577,6 +578,9 @@ CONFIG_SCHEMA = cv.All(
         cv.Optional(CONF_REMOTE_COUNT, default={"name": "Toshiba Remote Count"}): text_sensor.text_sensor_schema(
             entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
         ),
+        cv.Optional(CONF_LOCAL_REMOTE_ADDRESS, default={"name": "ESP address"}): text_sensor.text_sensor_schema(
+            entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+        ),
         cv.Optional(CONF_REMOTE_ADDRESSES, default={"name": "Toshiba Remote Addresses"}): text_sensor.text_sensor_schema(
             entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
         ),
@@ -864,6 +868,8 @@ async def to_code(config):
     cg.add(var.set_indoor_units_text_sensor(indoor_units))
     remote_count = await text_sensor.new_text_sensor(config[CONF_REMOTE_COUNT])
     cg.add(var.set_remote_count_text_sensor(remote_count))
+    local_address = await text_sensor.new_text_sensor(config[CONF_LOCAL_REMOTE_ADDRESS])
+    cg.add(var.set_local_remote_address_text_sensor(local_address))
     remote_addresses = await text_sensor.new_text_sensor(config[CONF_REMOTE_ADDRESSES])
     cg.add(var.set_remote_addresses_text_sensor(remote_addresses))
 

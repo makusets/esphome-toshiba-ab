@@ -70,7 +70,7 @@ climate:
 
      
     master: 0x00                # optional, will autodetect if omitted (recommended)
-    remote: 0x40                # optional, will autoassign if omitted (recommended)
+    # remote: 0x40              # Uncomment only to force a fixed address and disable collision avoidance.
     
  
     frame_format: tcc-link      # optional, defaults to autodetect; force "tcc-link" for TCC-Link, "hm" for its HM variation, or "tu2c" for TU2C; check UART parity too
