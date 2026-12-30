@@ -193,6 +193,26 @@ installation steps and enclosure details are collected in the
 
 </details>
 
+### Checking for a remote address collision
+
+Leave `remote` out of the climate configuration for automatic addressing.
+Setting `remote: 0x40` fixes the ESP at that address even if another controller
+uses it. This option is independent of `frame_format`.
+
+With the updated component, compare these diagnostics in Home Assistant or
+the ESPHome web interface after operating the wired controller.
+
+- **ESP address** shows the ESP's selected address for all five protocols.
+  The starting address is `0x40` for TCC-Link, HM and ESTIA R32, `0x50` for TU2C
+  and `0x60` for ESTIA R410A. If no address remains, it shows `Unavailable`.
+  On TCC-Link and HM, if a wall controller sends a valid frame from
+  `0x40`, the ESP normally moves to `0x41` and announces the new address.
+  It skips occupied addresses and reserves `0x42` for temperature reports.
+  The selected address alone does not confirm that the indoor unit acknowledged it.
+- **Toshiba Remote Addresses** lists other controllers observed in the first
+  three minutes. Seeing `0x40` here after the ESP moves is expected.
+  Automatic collision detection continues after this discovery window.
+
 <details>
 <summary><strong>Air-to-air systems (conventional air conditioning)</strong></summary>
 

@@ -70,7 +70,7 @@ climate:
     
     
     master: 0x00                # optional, will autodetect if omitted (recommended)
-    remote: 0x40                # optional, will autoassign if omitted (recommended)
+    # remote: 0x40              # Uncomment only to force a fixed address and disable collision avoidance.
     frame_format: tcc-link      # defaults to auto if ommitted. Needs to be set for hm, tu2c, estia and estia_a0
                                 # if using any of these protocols (check docs/frame_formats.md)
 
