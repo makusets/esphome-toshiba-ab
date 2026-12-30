@@ -42,3 +42,6 @@ captured packet, limits, heating compatibility, mode changes, Off, Auto,
 read-only behavior and the startup transmission guard. Live results belong to
 the deployment record; a matching packet alone does not establish circulation
 or compressor operation.
+
+Optional [FC device-limit checks](estia_fc_limits.md) can restrict fixed Zone 1
+targets using attributed device reads, with no change to default behavior.
