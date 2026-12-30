@@ -8,6 +8,11 @@ ESTIA hydronic heat-pump systems that communicate over the two-wire **AB bus**.
 
 <img src="hardware/v3.3_SMD/v3_3_SMD.JPG" width="60%" alt="Toshiba AB v3.3_SMD board"> <img src="card.JPG" width="30%" alt="Assembled Toshiba AB board">
 
+**[Download ready-to-flash firmware](firmware/README.md#choose-your-firmware)** for
+TCC-Link, HM, TU2C, ESTIA R32 or ESTIA R410A. No YAML or compilation required.
+Already have a pre-flashed board? [Set up Wi-Fi](firmware/README.md#set-up-wi-fi)
+and [update it wirelessly](firmware/README.md#update-over-wi-fi).
+
 ## Changelog
 
 ### November 2026 — v3.3 DIY hardware revision
@@ -107,9 +112,17 @@ then use the selection tables below and the
 
 ## Start here: flash and connect the board
 
-These essential installation steps are deliberately kept visible rather than
-inside a collapsible section. Read the complete [hardware guide](docs/hardware.md)
-before building a board or substituting components.
+Read the [hardware guide](docs/hardware.md) before connecting the board.
+Choose the setup that matches your board.
+
+- **Pre-flashed board** — Follow [step 2](#2-connect-the-board-to-the-ac-system)
+  if wiring is needed, then [configure Wi-Fi](firmware/README.md#set-up-wi-fi).
+  Allow up to **90 seconds** for the password-free setup network to appear.
+- **Blank board** — [Choose a binary and install it over USB](firmware/README.md).
+  Each build includes the Home Assistant API, Wi-Fi captive portal, web server
+  and over-the-air (OTA) updates.
+- **Custom configuration** — Follow step 1 below to build from YAML, for example
+  to enable API encryption or change the UART pins.
 
 ### 1. Flash ESPHome over USB
 
