@@ -125,6 +125,7 @@ CONF_TEST_MODE_ACTIVE = "test_mode_active"
 CONF_REMOTE_ERROR = "remote_error"
 CONF_FAULT_CODE = "fault_code"
 CONF_FAULT_ACTIVE = "fault_active"
+CONF_MANUAL_SENSOR_QUERY = "manual_sensor_query"
 
 #AC Sensors addresses
 
@@ -139,6 +140,12 @@ SENSOR_ITEM_SCHEMA = cv.Schema({
     cv.Optional(CONF_SCALE,   default=1.0): cv.float_,               # scale factor
     cv.Optional(CONF_INTERVAL, default="5min"): cv.positive_time_period_milliseconds,
     cv.Required("sensor"): sensor.sensor_schema(),                   # standard sensor schema (name, unit_of_measurement, etc.)
+})
+
+MANUAL_SENSOR_QUERY_SCHEMA = cv.Schema({
+    cv.Optional("value"): sensor.sensor_schema(accuracy_decimals=0),
+    **{cv.Optional(key): text_sensor.text_sensor_schema(entity_category=ENTITY_CATEGORY_DIAGNOSTIC)
+       for key in ("type", "code", "returned_code", "status", "raw")},
 })
 
 ToshibaAbClimate =  toshiba_ab_ns.class_(
@@ -186,6 +193,8 @@ ToshibaAbOnDataReceivedTrigger = toshiba_ab_ns.class_(
 ToshibaAbSendRawFrameAction = toshiba_ab_ns.class_(
     "ToshibaAbSendRawFrameAction", automation.Action
 )
+ToshibaAbQuerySensorAction = toshiba_ab_ns.class_("ToshibaAbQuerySensorAction", automation.Action)
+ToshibaAbQueryFcAction = toshiba_ab_ns.class_("ToshibaAbQueryFcAction", automation.Action)
 
 # ESPHome added the ``synchronous`` registration flag after the 2025.11
 # release. Pass it when supported, while remaining loadable by older versions.
@@ -272,6 +281,8 @@ def _hardware_uart_rx_pin(value):
 
 
 def _add_automatic_entities(config):
+    if CONF_MANUAL_SENSOR_QUERY in config and config.get(CONF_FRAME_FORMAT, "auto") != "estia":
+        raise cv.Invalid("manual_sensor_query requires frame_format: estia")
     if str(config.get(CONF_FRAME_FORMAT, "auto")).lower() == "a0":
         config.setdefault(CONF_ZONE1_CLIMATE, True)
     if str(config.get(CONF_FRAME_FORMAT, "auto")).lower() == "estia":
@@ -359,6 +370,7 @@ CONFIG_SCHEMA = cv.All(
             device_class = DEVICE_CLASS_CONNECTIVITY,
             entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
         ),
+        cv.Optional(CONF_MANUAL_SENSOR_QUERY): MANUAL_SENSOR_QUERY_SCHEMA,
         cv.Optional(CONF_FAULT_CODE): text_sensor.text_sensor_schema(
             entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
         ),
@@ -983,6 +995,15 @@ async def to_code(config):
     if CONF_REMOTE_ERROR in config:
         sens = await binary_sensor.new_binary_sensor(config[CONF_REMOTE_ERROR])
         cg.add(var.set_remote_error_binary_sensor(sens))
+    if CONF_MANUAL_SENSOR_QUERY in config:
+        query = config[CONF_MANUAL_SENSOR_QUERY]
+        if "value" in query:
+            sens = await sensor.new_sensor(query["value"])
+            cg.add(var.set_manual_sensor_query_value_sensor(sens))
+        for key in ("type", "code", "returned_code", "status", "raw"):
+            if key in query:
+                sens = await text_sensor.new_text_sensor(query[key])
+                cg.add(getattr(var, f"set_manual_sensor_query_{key}_text_sensor")(sens))
     if CONF_FAULT_CODE in config:
         sens = await text_sensor.new_text_sensor(config[CONF_FAULT_CODE])
         cg.add(var.set_fault_code_text_sensor(sens))
@@ -1062,4 +1083,26 @@ async def to_code_send_raw_frame(config, action_id, template_arg, args):
     var = cg.new_Pvariable(action_id, template_arg, await cg.get_variable(config[CONF_ID]))
     template_ = await cg.templatable(config[CONF_FRAME], args, cg.std_string)
     cg.add(var.set_frame(template_))
+    return var
+
+
+SERVICE_READ_SCHEMA = cv.Schema({
+    cv.Required(CONF_ID): cv.use_id(ToshibaAbClimate),
+    cv.Required(CONF_ADDRESS): cv.templatable(cv.hex_uint8_t),
+})
+
+
+@automation.register_action("toshiba_ab.query_sensor", ToshibaAbQuerySensorAction,
+                            SERVICE_READ_SCHEMA, **RAW_FRAME_ACTION_OPTIONS)
+async def to_code_query_sensor(config, action_id, template_arg, args):
+    var = cg.new_Pvariable(action_id, template_arg, await cg.get_variable(config[CONF_ID]))
+    cg.add(var.set_address(await cg.templatable(config[CONF_ADDRESS], args, cg.uint8)))
+    return var
+
+
+@automation.register_action("toshiba_ab.query_fc", ToshibaAbQueryFcAction,
+                            SERVICE_READ_SCHEMA, **RAW_FRAME_ACTION_OPTIONS)
+async def to_code_query_fc(config, action_id, template_arg, args):
+    var = cg.new_Pvariable(action_id, template_arg, await cg.get_variable(config[CONF_ID]))
+    cg.add(var.set_address(await cg.templatable(config[CONF_ADDRESS], args, cg.uint8)))
     return var

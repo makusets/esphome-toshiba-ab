@@ -22,9 +22,36 @@ uart:
 climate:
   - platform: toshiba_ab
     name: Estia DHW
+    id: toshiba_estia
     frame_format: estia
     zone1_climate:
       supports_heat: false
       supports_auto: false
     curve_shift:
       name: Heating Curve Shift
+    manual_sensor_query:
+      value:
+        name: Manual Read Value
+      type:
+        name: Manual Read Type
+      code:
+        name: Manual Requested Code
+      returned_code:
+        name: Manual Returned Code
+      status:
+        name: Manual Read Status
+      raw:
+        name: Manual Raw Value
+
+# These scripts are compiled, but never invoked automatically.
+script:
+  - id: read_outdoor
+    then:
+      - toshiba_ab.query_sensor:
+          id: toshiba_estia
+          address: 0x61
+  - id: read_heating_limit
+    then:
+      - toshiba_ab.query_fc:
+          id: toshiba_estia
+          address: !lambda return 0x1A;
